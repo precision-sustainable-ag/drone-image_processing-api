@@ -10,35 +10,13 @@ from pathlib import Path
 from config import config
 import certifi
 
-def _resolve_paths():
-    """
-    Rewrite Docker-style defaults (/app/...) to OOD-safe HOME paths when present.
-    Also persists the resolved values back into the loaded config dict so other
-    modules that read from config get the correct, writable paths.
-    """
-    cfg = config['default'] if 'default' in config else config
-
-    app_log_dir = os.environ.get("APP_LOG_DIR", os.path.expanduser("~/ondemand/data/backend/logs"))
-    app_storage_dir = os.environ.get("APP_STORAGE_DIR", os.path.expanduser("~/ondemand/data/backend/storage"))
-
-    # Replace paths from config.yml
-    main_log_file = cfg['main_log_file'].replace("/app/logs", app_log_dir)
-    storage_path = cfg.get('storage_path', "/app/backend_storage/").replace(
-        "/app/backend_storage/", app_storage_dir.rstrip("/") + "/"
-    )
-
-    # Persist back for others
-    cfg['main_log_file'] = main_log_file
-    cfg['storage_path'] = storage_path
-    return main_log_file, storage_path
-
 def est_time(*args):
     """Convert current time to US Eastern Time"""
     return datetime.now(ZoneInfo("America/New_York")).timetuple()
 
 def setup_logging():
     # Configure the log file path
-    log_file, _ = _resolve_paths()
+    log_file = config['main_log_file']
     log_folder = os.path.dirname(log_file)
     Path(log_folder).mkdir(parents=True, exist_ok=True)
 

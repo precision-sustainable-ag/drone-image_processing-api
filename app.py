@@ -6,7 +6,7 @@ import zipfile
 from datetime import datetime
 
 import flask
-from flask import Flask, send_from_directory
+from flask import Flask
 from flask_cors import CORS
 
 from pyproj import Transformer
@@ -22,31 +22,12 @@ from shapely.geometry import Polygon, mapping
 import main
 import utils
 from config import config
+from frontend import register_frontend_routes
 
-FRONTEND_BUILD_DIR = os.path.join(os.path.dirname(__file__), '..', 'drone-image-manipulation', 'build')
-
-app = Flask(
-    __name__,
-    static_folder=os.path.join(FRONTEND_BUILD_DIR, "static"),
-    static_url_path="/backend/static",   # <— IMPORTANT
-)
-
+app = Flask(__name__, static_folder=None)
 CORS(app)
+register_frontend_routes(app, config["frontend_dir"])
 
-@app.route("/")
-def index():
-    return send_from_directory(FRONTEND_BUILD_DIR, "index.html")
-
-@app.route("/<path:path>")
-def serve_frontend(path):
-    full_path = os.path.join(FRONTEND_BUILD_DIR, path)
-
-    # Serve real build files (manifest, icons, asset-manifest, etc.)
-    if os.path.isfile(full_path):
-        return send_from_directory(FRONTEND_BUILD_DIR, path)
-
-    # SPA fallback for client-side routes
-    return send_from_directory(FRONTEND_BUILD_DIR, "index.html")
 utils.setup_logging()
 logger = logging.getLogger(__name__)
 
