@@ -6,6 +6,7 @@ This is the codebase for the backend of drone image processing tool (app 2)
 - Database: mongodb
 
 ### Prod setup
+> Legacy installation instructions below are not intended for the Atlas/Ceres sandbox deployment. Do not execute `run.sh` on shared HPC systems.
 - Clone the repo
 - Execute `./run.sh`
 > `run.sh` will create and configure both the frontend (https://github.com/precision-sustainable-ag/drone-image-manipulation) and the backend 
@@ -13,7 +14,7 @@ This is the codebase for the backend of drone image processing tool (app 2)
 ### Dev/Test setup
 - Create a python 3.9 virtual env
 - Install the required libaries using requirements.txt (`pip install -r requirements.txt`)
-- Change `config.py` to match your local database credentials and flight data storage path
+- Supply runtime configuration using the [viewer API configuration contract](docs/viewer-api-config.md). Do not put credentials in tracked files.
 - Get dev data from Jinam
     - Copy flight data to your local flight data storage location
     - Import the corresponding database entries to your database collection

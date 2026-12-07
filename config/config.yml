@@ -1,5 +1,5 @@
 default:
-  main_log_file: /app/logs/{DATE}_main.log
+  main_log_file: ~/ondemand/data/backend/logs/{DATE}_main.log
   database_details:
     auth_mechanism: SCRAM-SHA-256
-  storage_path: /rs1/shares/cals-research-station/
+  storage_path: ~/ondemand/data/backend/storage

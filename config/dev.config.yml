@@ -1,7 +1,5 @@
+# Database connection strings must be supplied at runtime or via private YAML.
 database_details:
-  host: host.docker.internal
-  username: admin
-  password: yolo
   database: drone-pilot
   collection: flight-information
   auth_source: admin
