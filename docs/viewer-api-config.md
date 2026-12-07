@@ -50,9 +50,28 @@ and PyYAML installed:
 python -m unittest discover -s tests -v
 ```
 
-The tests do not need MongoDB, flight data or the tiler. The existing
-Gunicorn WSGI entry point remains `app:app`; container packaging and
-service startup will be addressed separately.
+The unit tests do not need a compiled frontend, MongoDB, flight data or
+the tiler.
+
+### Application smoke test
+
+Install the full `requirements.txt` and build the sibling frontend
+(or set `APP_FRONTEND_DIR` to its compiled Vite output). From the API
+repository, run the smoke test separately in a fresh Python process:
+
+```bash
+python -m unittest discover -s tests -p smoke_app.py -v
+```
+
+This imports the real Flask application and its geospatial dependencies,
+uses a temporary log directory, checks the entry page and a real compiled
+JavaScript asset, verifies that a missing asset returns 404, and prints
+the registered routes. It does not start a listening service, call
+database-backed endpoints or contact the tiler. The smoke test is
+intentionally excluded from default unit-test discovery.
+
+The existing Gunicorn WSGI entry point remains `app:app`; container
+packaging and service startup will be addressed separately.
 
 Do not expose the existing tiler proxy or use this branch in production
 until proxy correctness, authorization, raster-path confinement and
