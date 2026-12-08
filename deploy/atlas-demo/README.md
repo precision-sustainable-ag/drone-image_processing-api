@@ -1,0 +1,7 @@
+# Atlas viewer demonstration
+
+Use the paired frontend demo branch and the restricted tiler integration branch. Build the frontend first. Run only on Atlas development allocations, using the existing centralized Apptainer environments; the API environment must include Gunicorn. The single-flight demo uses the existing published Sandhills product. No ODM jobs or database writes.
+
+`bash deploy/atlas-demo/run-viewer.sh <port>` binds the API to loopback for smoke testing. OOD uses the same launcher with `0.0.0.0` and forwards the authenticated browser through `/rnode/`. Copy the OOD template into `~/ondemand/dev/drone-data-viewer/`. Use account `dash_drone`, partition `development`, one slot. The launcher creates a private password at `~/.config/drone-data-viewer/atlas-demo/password`; browser username is `viewer`. Do not share or log the password. Service token is separate and generated for each allocation. Both processes are supervised together; private log directory is printed in session output. Do not use public routing or production data. OOD Basic authentication forwarding and browser behavior require live verification; if authentication fails, do not disable the gate. Explicit flight bind is read-only; existing site defaults may mount other paths, so this is not a complete OS isolation mechanism.
+
+The demo entry point is intentionally separate from `app.py`; only published orthophoto discovery and rendering are supported. No production authorization or general catalog support is implied.
