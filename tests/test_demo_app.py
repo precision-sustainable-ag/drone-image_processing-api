@@ -136,12 +136,14 @@ class DemoTests(unittest.TestCase):
             self.assertEqual(client.get(BASE + "/metadata").status_code, 404)
 
 
-    def cache_fixture(self):
+    def cache_fixture(self, invite_token="", invite_expiry=""):
         settings = {"VIEWER_DEMO_ORGANIZATION_ID": ORG,
                     "VIEWER_DEMO_FLIGHT_ID": FLIGHT,
                     "VIEWER_DEMO_SLURM_JOB_ID": "123",
                     "TILER_SERVICE_TOKEN": "c" * 64,
                     "VIEWER_DEMO_PASSWORD": "d" * 32,
+                    "VIEWER_DEMO_INVITE_TOKEN": invite_token,
+                    "VIEWER_DEMO_INVITE_EXPIRY": invite_expiry,
                     "TILER_INTERNAL_URL": "http://127.0.0.1:8123"}
         frontend = self.root / "frontend"
         frontend.mkdir()
@@ -282,6 +284,56 @@ class DemoTests(unittest.TestCase):
             self.assertEqual(result.headers["Cache-Control"], "no-store")
             self.assertNotIn("ETag", result.headers)
         upstream.assert_not_called()
+
+
+    def test_invitation_sign_in(self):
+        with patch("demo_app.time.time", return_value=1000):
+            app, _, _, _ = self.cache_fixture("f" * 64, "2000")
+            client = app.test_client()
+            origin = "https://localhost"
+            self.assertEqual(client.get("/ping", base_url=origin).status_code, 401)
+            page = client.get("/invite", base_url=origin)
+            self.assertEqual(page.status_code, 200)
+            self.assertIn(b"location.hash.slice(1)", page.data)
+            self.assertIn(b"history.replaceState", page.data)
+            self.assertNotIn(b"f" * 64, page.data)
+            self.assertEqual(page.headers["Cache-Control"], "no-store")
+            self.assertEqual(page.headers["Referrer-Policy"], "no-referrer")
+            self.assertIn("script-src 'nonce-", page.headers["Content-Security-Policy"])
+            self.assertEqual(client.get("/invite?token=bad", base_url=origin).status_code, 404)
+            self.assertEqual(client.post("/invite", data={"token": "e" * 64},
+                                         base_url=origin).status_code, 401)
+            self.assertEqual(client.get("/ping", base_url=origin).status_code, 401)
+            result = client.post("/invite", data={"token": "f" * 64}, base_url=origin)
+            self.assertEqual(result.status_code, 303)
+            self.assertEqual(result.headers["Location"], "./")
+            cookie = result.headers["Set-Cookie"]
+            for attr in ("Secure", "HttpOnly", "SameSite=Strict", "Max-Age=1000"):
+                self.assertIn(attr, cookie)
+            self.assertNotIn("Path=", cookie)
+            self.assertNotIn("Domain=", cookie)
+            self.assertEqual(client.get("/ping", base_url=origin).status_code, 200)
+            self.assertEqual(client.get("/flight-list", base_url=origin).status_code, 200)
+            second = app.test_client()
+            self.assertEqual(second.post("/invite", data={"token": "f" * 64},
+                                         base_url=origin).status_code, 303)
+            self.assertEqual(second.get("/ping", base_url=origin).status_code, 200)
+            self.assertEqual(app.test_client().get("/ping", base_url=origin).status_code, 401)
+            with patch("demo_app.time.time", return_value=2000):
+                self.assertEqual(client.get("/ping", base_url=origin).status_code, 401)
+                self.assertEqual(second.get("/ping", base_url=origin).status_code, 401)
+                self.assertEqual(client.post("/invite", data={"token": "f" * 64},
+                                             base_url=origin).status_code, 404)
+                self.assertEqual(client.get("/invite", base_url=origin).status_code, 404)
+
+    def test_invitation_disabled(self):
+        app, owner, _, _ = self.cache_fixture()
+        client = app.test_client()
+        origin = "https://localhost"
+        self.assertEqual(client.get("/invite", base_url=origin).status_code, 404)
+        self.assertEqual(client.post("/invite", data={"token": "f" * 64},
+                                     base_url=origin).status_code, 404)
+        self.assertEqual(owner.get("/ping", base_url=origin).status_code, 200)
 
 
 if __name__ == "__main__":
