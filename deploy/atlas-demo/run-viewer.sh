@@ -64,8 +64,9 @@ trap 'exit 143' TERM
 if [[ "$bind" == 0.0.0.0 ]]; then
     invite_token="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
     invite_expiry="$(( $(date +%s) + 4 * 3600 ))"
-    invite_file="$private/invite-${SLURM_JOB_ID}-${port}"
-    (set -o noclobber; printf '%s\n' "$invite_token" > "$invite_file")
+    candidate="$private/invite-${SLURM_JOB_ID}-${port}"
+    (set -o noclobber; printf '%s\n' "$invite_token" > "$candidate")
+    invite_file="$candidate"
     echo "Private invitation credential file: $invite_file (expires in four hours or at session end)"
 fi
 (
