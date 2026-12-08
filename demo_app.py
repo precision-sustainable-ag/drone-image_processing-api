@@ -1,9 +1,12 @@
 """Read-only, single-flight Atlas OOD demonstration (not production API)."""
+import hashlib
 import json
 import hmac
 import os
 import re
 import secrets
+from collections import OrderedDict
+from threading import Lock
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -20,6 +23,8 @@ from pymongo.errors import PyMongoError
 from frontend import register_frontend_routes
 
 FIELD = "publication.products.orthophoto"
+TILE_RENDER_VERSION = "rgb-png-256-webmercator-bilinear-v1"
+MAX_TILE_VALIDATORS = 4096
 SOURCE = "odm/code/odm_orthophoto/odm_orthophoto.tif"
 HEX = re.compile(r"[0-9a-f]{64}")
 TEXT_FIELDS = ("research_station", "camera_make", "camera_model",
@@ -107,6 +112,9 @@ def create_app():
                          connectTimeoutMS=5000, socketTimeoutMS=5000)
     collection = client[db["database"]][db["collection"]]
     opener = build_opener(ProxyHandler({}), NoRedirect())
+    # Keep validators, not PNGs. One worker, shared by its request threads.
+    tile_validators = OrderedDict()
+    validator_lock = Lock()
     identity = {"organization_id": org, "flight_id": flight,
                 "status": "processed", "processing.slurm_job_id": job,
                 "stages.odm.state": "succeeded",
@@ -173,7 +181,12 @@ def create_app():
 
     @app.after_request
     def no_cache(response):
-        response.headers["Cache-Control"] = "no-store"
+        if (request.endpoint == "tile" and response.status_code in (200, 304)
+                and response.get_etag()[0] is not None):
+            response.headers["Cache-Control"] = "private, max-age=0, must-revalidate"
+            response.vary.add("Cookie")
+        else:
+            response.headers["Cache-Control"] = "no-store"
         return response
 
     @app.get("/ping")
@@ -198,9 +211,30 @@ def create_app():
     def proxy(flight_id, endpoint, mime, limit):
         if flight_id != flight or request.args:
             return jsonify(error="Not available"), 404
-        _, reference = lookup()
+        row, reference = lookup()
         if not reference:
             return jsonify(error="Not available"), 404
+
+        cache_key = None
+        if mime == "image/png":
+            product = row["publication"]["products"]["orthophoto"]
+            cache_key = (
+                TILE_RENDER_VERSION, reference["organization_id"],
+                reference["flight_id"], reference["artifact"],
+                product["sha256"], product["policy_version"], endpoint,
+            )
+            # The publication contract requires immutable artifacts. Scope
+            # validators to a previously successful render, so an unknown
+            # or out-of-coverage tile cannot produce a speculative 304.
+            with validator_lock:
+                known = tile_validators.get(cache_key)
+                if known is not None:
+                    tile_validators.move_to_end(cache_key)
+            if known is not None and request.if_none_match.contains_weak(known):
+                response = Response(status=304)
+                response.set_etag(known, weak=True)
+                return response
+
         req = Request(tiler + endpoint + "?" + urlencode(reference),
                       headers={"Authorization": "Bearer " + token})
         try:
@@ -217,7 +251,23 @@ def create_app():
                     return jsonify({key: meta[key] for key in keys})
                 if not body.startswith(b"\x89PNG\r\n\x1a\n"):
                     return jsonify(error="Invalid raster response"), 502
-                return Response(body, mimetype=mime)
+                # Include the actual rendered bytes and publication/render
+                # identity. A changed representation gets a new validator.
+                etag = hashlib.sha256(
+                    json.dumps(cache_key, separators=(",", ":")).encode("utf-8")
+                    + b"\x00" + body
+                ).hexdigest()
+                with validator_lock:
+                    tile_validators[cache_key] = etag
+                    tile_validators.move_to_end(cache_key)
+                    while len(tile_validators) > MAX_TILE_VALIDATORS:
+                        tile_validators.popitem(last=False)
+                if request.if_none_match.contains_weak(etag):
+                    response = Response(status=304)
+                else:
+                    response = Response(body, mimetype=mime)
+                response.set_etag(etag, weak=True)
+                return response
         except HTTPError as exc:
             code = exc.code
             exc.close()
