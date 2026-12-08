@@ -1,5 +1,6 @@
 """Contract and route tests for the restricted demonstration entry point."""
 import copy
+import base64
 import os
 import tempfile
 import unittest
@@ -67,6 +68,7 @@ class DemoTests(unittest.TestCase):
                     "VIEWER_DEMO_FLIGHT_ID": FLIGHT,
                     "VIEWER_DEMO_SLURM_JOB_ID": "123",
                     "TILER_SERVICE_TOKEN": "c" * 64,
+                    "VIEWER_DEMO_PASSWORD": "d" * 32,
                     "TILER_INTERNAL_URL": "http://127.0.0.1:8123"}
         config = {"storage_path": str(self.root), "frontend_dir": str(self.root),
                   "database_details": {"connection_string": "mongodb://localhost",
@@ -82,7 +84,9 @@ class DemoTests(unittest.TestCase):
             col.find.return_value.limit.return_value = [self.row]
             app = create_app()
             app.testing = True
+            self.assertEqual(app.test_client().get("/flight-list").status_code, 401)
             client = app.test_client()
+            client.environ_base["HTTP_AUTHORIZATION"] = "Basic " + base64.b64encode(("viewer:" + "d" * 32).encode()).decode()
             response = client.get("/flight-list")
             self.assertEqual(response.status_code, 200)
             details = response.json["flights"][FLIGHT]
