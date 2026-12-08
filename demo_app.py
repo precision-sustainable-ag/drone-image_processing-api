@@ -3,6 +3,7 @@ import json
 import hmac
 import os
 import re
+import secrets
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -12,7 +13,7 @@ from urllib.request import (HTTPRedirectHandler, ProxyHandler, Request,
 from uuid import UUID
 
 import certifi
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, jsonify, redirect, request
 from pymongo import MongoClient
 from pymongo.errors import PyMongoError
 
@@ -118,13 +119,53 @@ def create_app():
         row = rows[0]
         return row, resolve_product(row, root)
 
+    # One worker serves this restricted demo. A new worker/allocation
+    # invalidates previous browser sessions; never reuse the tiler token.
+    browser_token = secrets.token_hex(32)
+    cookie_name = "ddv_atlas_demo"
+
+    def login_form(failed=False):
+        message = "<p role='alert'>Invalid username or password.</p>" if failed else ""
+        html = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drone Data Viewer — Atlas demo</title></head>
+<body style="font-family:system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:1rem">
+<h1>Drone Data Viewer</h1><p>Atlas read-only demonstration</p>""" + message + """
+<form method="post" action="./login">
+<p><label>Username<br><input name="username" autocomplete="username" value="viewer" required></label></p>
+<p><label>Password<br><input name="password" type="password" autocomplete="current-password" required></label></p>
+<button type="submit">Sign in</button></form></body></html>"""
+        response = Response(html, status=401 if failed else 200, mimetype="text/html")
+        response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        return response
+
     @app.before_request
     def require_demo_access():
-        auth = request.authorization
-        if (auth is None or auth.type != "basic" or auth.username != "viewer" or
-                not hmac.compare_digest((auth.password or "").encode(), password.encode())):
-            return Response("Demo authentication required", status=401,
-                            headers={"WWW-Authenticate": 'Basic realm="Atlas Drone Data Viewer"'})
+        if request.endpoint == "demo_login":
+            return None
+        supplied = request.cookies.get(cookie_name, "")
+        if hmac.compare_digest(supplied.encode(), browser_token.encode()):
+            return None
+        if request.path == "/" and request.method == "GET":
+            return login_form()
+        return jsonify(error="Demo authentication required"), 401
+
+    @app.post("/login")
+    def demo_login():
+        if request.content_length is None or request.content_length > 4096:
+            return jsonify(error="Invalid login request"), 400
+        if (request.form.get("username") != "viewer" or
+                not hmac.compare_digest(request.form.get("password", "").encode(), password.encode())):
+            return login_form(failed=True)
+        response = redirect("./", code=303)
+        # Omit Path deliberately. The browser derives the cookie path from
+        # the external /rnode/<host>/<port>/login URL, not the stripped
+        # Flask route. Never set a domain-wide cookie or send it over HTTP.
+        response.set_cookie(cookie_name, browser_token, max_age=8 * 3600,
+                            secure=True, httponly=True, samesite="Strict",
+                            path=None)
+        return response
 
     @app.errorhandler(PyMongoError)
     def database_error(_exc):
