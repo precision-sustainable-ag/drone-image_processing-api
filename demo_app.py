@@ -1,5 +1,6 @@
 """Read-only, single-flight Atlas OOD demonstration (not production API)."""
 import json
+import hmac
 import os
 import re
 from datetime import datetime
@@ -82,6 +83,9 @@ def create_app():
     flight = os.environ["VIEWER_DEMO_FLIGHT_ID"]
     job = os.environ["VIEWER_DEMO_SLURM_JOB_ID"]
     token = os.environ["TILER_SERVICE_TOKEN"]
+    password = os.environ["VIEWER_DEMO_PASSWORD"]
+    if not re.fullmatch(r"[0-9a-f]{32,64}", password):
+        raise ValueError("Invalid demo access password")
     tiler = os.environ["TILER_INTERNAL_URL"].rstrip("/")
     root = Path(config["storage_path"]).resolve(strict=True)
     db = config["database_details"]
@@ -113,6 +117,14 @@ def create_app():
             return None, None
         row = rows[0]
         return row, resolve_product(row, root)
+
+    @app.before_request
+    def require_demo_access():
+        auth = request.authorization
+        if (auth is None or auth.type != "basic" or auth.username != "viewer" or
+                not hmac.compare_digest((auth.password or "").encode(), password.encode())):
+            return Response("Demo authentication required", status=401,
+                            headers={"WWW-Authenticate": 'Basic realm="Atlas Drone Data Viewer"'})
 
     @app.errorhandler(PyMongoError)
     def database_error(_exc):
