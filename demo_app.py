@@ -51,7 +51,8 @@ def resolve_product(row, root):
                 not digest(source["sha256"]) or not digest(product["sha256"]) or
                 source["relative_path"] != SOURCE or
                 row["artifacts"]["orthophoto"] != SOURCE or
-                type(product["size_bytes"]) is not int or
+                not isinstance(product["size_bytes"], int) or
+                isinstance(product["size_bytes"], bool) or
                 product["size_bytes"] <= 0 or
                 not isinstance(product["validated_at"], datetime) or
                 not isinstance(product["published_at"], datetime)):
