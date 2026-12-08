@@ -1,5 +1,8 @@
 """Contract and route tests for the restricted demonstration entry point."""
 import copy
+from contextlib import ExitStack
+from io import BytesIO
+from urllib.error import HTTPError
 import os
 import tempfile
 import unittest
@@ -131,6 +134,154 @@ class DemoTests(unittest.TestCase):
             col.find.return_value.limit.return_value = [self.row, self.row]
             self.assertEqual(client.get("/flight-list").json, {"flights": {}})
             self.assertEqual(client.get(BASE + "/metadata").status_code, 404)
+
+
+    def cache_fixture(self):
+        settings = {"VIEWER_DEMO_ORGANIZATION_ID": ORG,
+                    "VIEWER_DEMO_FLIGHT_ID": FLIGHT,
+                    "VIEWER_DEMO_SLURM_JOB_ID": "123",
+                    "TILER_SERVICE_TOKEN": "c" * 64,
+                    "VIEWER_DEMO_PASSWORD": "d" * 32,
+                    "TILER_INTERNAL_URL": "http://127.0.0.1:8123"}
+        frontend = self.root / "frontend"
+        frontend.mkdir()
+        config = {"storage_path": str(self.root), "frontend_dir": str(frontend),
+                  "database_details": {"connection_string": "mongodb://localhost",
+                      "database": "drone-pilot-atlas-sandbox",
+                      "collection": "flight-information"}}
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(os.environ, settings))
+        stack.enter_context(patch("config.config", config))
+        mongo = stack.enter_context(patch("demo_app.MongoClient"))
+        opener = stack.enter_context(patch("demo_app.build_opener"))
+        col = mongo.return_value.__getitem__.return_value.__getitem__.return_value
+        col.find.return_value.limit.return_value = [self.row]
+        app = create_app()
+        app.testing = True
+        client = app.test_client()
+        login = client.post("/login", data={
+            "username": "viewer", "password": "d" * 32
+        }, base_url="https://localhost")
+        self.assertEqual(login.status_code, 303)
+        upstream = MagicMock()
+        upstream.status = 200
+        upstream.headers.get_content_type.return_value = "image/png"
+        upstream.read.return_value = b"\x89PNG\r\n\x1a\n"
+        request_upstream = opener.return_value.open
+        request_upstream.return_value.__enter__.return_value = upstream
+        return app, client, col, request_upstream
+
+    def test_tile_cache_revalidation(self):
+        app, client, col, upstream = self.cache_fixture()
+        url = BASE + "/tiles/18/73042/103669.png"
+        first = client.get(url, base_url="https://localhost")
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.headers["Cache-Control"],
+                         "private, max-age=0, must-revalidate")
+        self.assertIn("Cookie", first.vary)
+        etag = first.headers["ETag"]
+        self.assertTrue(etag.startswith('W/"'))
+        upstream.assert_called_once()
+        col.find.reset_mock()
+
+        cached = client.get(url, headers={"If-None-Match": etag},
+                            base_url="https://localhost")
+        self.assertEqual(cached.status_code, 304)
+        self.assertEqual(cached.data, b"")
+        self.assertEqual(cached.headers["ETag"], etag)
+        self.assertEqual(cached.headers["Cache-Control"],
+                         first.headers["Cache-Control"])
+        self.assertIn("Cookie", cached.vary)
+        upstream.assert_called_once()
+        col.find.assert_called_once()
+
+        # Weak comparison also accepts the corresponding strong validator.
+        cached = client.get(url, headers={"If-None-Match": '"other", ' + etag[2:]},
+                            base_url="https://localhost")
+        self.assertEqual(cached.status_code, 304)
+        upstream.assert_called_once()
+
+        # An identical request without a validator is not a cache hit.
+        self.assertEqual(client.get(url, base_url="https://localhost").status_code, 200)
+        self.assertEqual(upstream.call_count, 2)
+
+    def test_tile_cache_invalidation_and_access(self):
+        app, client, col, upstream = self.cache_fixture()
+        url = BASE + "/tiles/18/73042/103669.png"
+        first = client.get(url, base_url="https://localhost")
+        headers = {"If-None-Match": first.headers["ETag"]}
+        self.assertEqual(first.status_code, 200)
+        denied = app.test_client().get(url, headers=headers, base_url="https://localhost")
+        self.assertEqual(denied.status_code, 401)
+        self.assertEqual(denied.headers["Cache-Control"], "no-store")
+        self.assertNotIn("ETag", denied.headers)
+        upstream.assert_called_once()
+
+        for rows in ([], [self.row, self.row]):
+            col.find.return_value.limit.return_value = rows
+            missing = client.get(url, headers=headers, base_url="https://localhost")
+            self.assertEqual(missing.status_code, 404)
+            self.assertEqual(missing.headers["Cache-Control"], "no-store")
+            self.assertNotIn("ETag", missing.headers)
+        col.find.return_value.limit.return_value = [self.row]
+        self.file.unlink()
+        missing = client.get(url, headers=headers, base_url="https://localhost")
+        self.assertEqual(missing.status_code, 404)
+        upstream.assert_called_once()
+        self.file.write_bytes(b"test")
+
+        self.product(self.row)["sha256"] = "e" * 64
+        changed = client.get(url, headers=headers, base_url="https://localhost")
+        self.assertEqual(changed.status_code, 200)
+        self.assertNotEqual(changed.headers["ETag"], first.headers["ETag"])
+        with patch("demo_app.TILE_RENDER_VERSION", "test-render-v2"):
+            changed_again = client.get(url, headers={"If-None-Match": changed.headers["ETag"]},
+                                       base_url="https://localhost")
+        self.assertEqual(changed_again.status_code, 200)
+        self.assertNotEqual(changed_again.headers["ETag"], changed.headers["ETag"])
+        other_tile = client.get(BASE + "/tiles/18/73043/103669.png",
+                                headers=headers, base_url="https://localhost")
+        self.assertEqual(other_tile.status_code, 200)
+        self.assertNotEqual(other_tile.headers["ETag"], first.headers["ETag"])
+        self.assertEqual(upstream.call_count, 4)
+
+    def test_tile_cache_unknown_tile_and_eviction(self):
+        _, client, _, upstream = self.cache_fixture()
+        urls = [BASE + f"/tiles/18/{x}/103669.png" for x in (73042, 73043, 73044)]
+        with patch("demo_app.MAX_TILE_VALIDATORS", 2):
+            first = client.get(urls[0], base_url="https://localhost")
+            etag = first.headers["ETag"]
+            for url in urls[1:]:
+                self.assertEqual(client.get(url, base_url="https://localhost").status_code, 200)
+            self.assertEqual(upstream.call_count, 3)
+            # Eviction is a performance miss, not a correctness failure.
+            result = client.get(urls[0], headers={"If-None-Match": etag},
+                                base_url="https://localhost")
+            self.assertEqual(result.status_code, 304)
+            self.assertEqual(upstream.call_count, 4)
+
+        upstream.side_effect = HTTPError("http://localhost", 404, "Not found",
+                                         {}, BytesIO(b""))
+        unknown = BASE + "/tiles/18/73045/103669.png"
+        result = client.get(unknown, headers={"If-None-Match": "*"},
+                            base_url="https://localhost")
+        self.assertEqual(result.status_code, 404)
+        self.assertEqual(result.headers["Cache-Control"], "no-store")
+        self.assertNotIn("ETag", result.headers)
+        self.assertEqual(upstream.call_count, 5)
+        result = client.get(unknown, headers={"If-None-Match": "*"},
+                            base_url="https://localhost")
+        self.assertEqual(result.status_code, 404)
+        self.assertEqual(upstream.call_count, 6)
+
+    def test_non_tile_responses_are_not_cached(self):
+        _, client, _, upstream = self.cache_fixture()
+        for url in ("/ping", "/flight-list", BASE + "/tiles/18/999999/0.png"):
+            result = client.get(url, base_url="https://localhost")
+            self.assertEqual(result.headers["Cache-Control"], "no-store")
+            self.assertNotIn("ETag", result.headers)
+        upstream.assert_not_called()
 
 
 if __name__ == "__main__":
