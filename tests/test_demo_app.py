@@ -1,6 +1,5 @@
 """Contract and route tests for the restricted demonstration entry point."""
 import copy
-import base64
 import os
 import tempfile
 import unittest
@@ -86,7 +85,23 @@ class DemoTests(unittest.TestCase):
             app.testing = True
             self.assertEqual(app.test_client().get("/flight-list").status_code, 401)
             client = app.test_client()
-            client.environ_base["HTTP_AUTHORIZATION"] = "Basic " + base64.b64encode(("viewer:" + "d" * 32).encode()).decode()
+            self.assertIn(b'action="./login"', client.get("/").data)
+            self.assertEqual(client.get("/flight-list").status_code, 401)
+            self.assertEqual(client.post("/login", data={
+                "username": "viewer", "password": "wrong"
+            }).status_code, 401)
+            login = client.post("/login", data={
+                "username": "viewer", "password": "d" * 32
+            })
+            self.assertEqual(login.status_code, 303)
+            self.assertEqual(login.headers["Location"], "./")
+            cookie = login.headers["Set-Cookie"]
+            self.assertIn("Secure", cookie)
+            self.assertIn("HttpOnly", cookie)
+            self.assertIn("SameSite=Strict", cookie)
+            self.assertNotIn("Path=", cookie)
+            self.assertNotIn("Domain=", cookie)
+            self.assertEqual(app.test_client().get(BASE + "/metadata").status_code, 401)
             response = client.get("/flight-list")
             self.assertEqual(response.status_code, 200)
             details = response.json["flights"][FLIGHT]
