@@ -45,8 +45,12 @@ module load apptainer/1.4.3
 mount="$flight_dir:$flight_dir:ro"
 tiler_pid=""
 api_pid=""
+invite_file=""
+invite_token=""
+invite_expiry=""
 cleanup() {
     trap - EXIT INT TERM
+    if [[ -n "$invite_file" ]]; then rm -f -- "$invite_file"; fi
     for pid in "$api_pid" "$tiler_pid"; do
         if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; fi
     done
@@ -57,6 +61,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+if [[ "$bind" == 0.0.0.0 ]]; then
+    invite_token="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+    invite_expiry="$(( $(date +%s) + 4 * 3600 ))"
+    invite_file="$private/invite-${SLURM_JOB_ID}-${port}"
+    (set -o noclobber; printf '%s\n' "$invite_token" > "$invite_file")
+    echo "Private invitation credential file: $invite_file (expires in four hours or at session end)"
+fi
 (
     cd "$tiler"
     unset APPTAINERENV_MONGODB_URI APPTAINERENV_DPU_MONGODB_CONNECTION_STRING
@@ -99,6 +110,8 @@ fi
     export APPTAINERENV_VIEWER_DEMO_SLURM_JOB_ID=21365127
     export APPTAINERENV_TILER_SERVICE_TOKEN="$token"
     export APPTAINERENV_VIEWER_DEMO_PASSWORD="$password"
+    export APPTAINERENV_VIEWER_DEMO_INVITE_TOKEN="$invite_token"
+    export APPTAINERENV_VIEWER_DEMO_INVITE_EXPIRY="$invite_expiry"
     export APPTAINERENV_TILER_INTERNAL_URL="http://127.0.0.1:$internal"
     exec apptainer exec --cleanenv --bind "$mount" \
         "$project/drone-data-viewer-images/python-3.11-bookworm.sif" "$venv_api/bin/python" -m gunicorn \
