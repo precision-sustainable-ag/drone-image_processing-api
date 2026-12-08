@@ -5,6 +5,7 @@ import hmac
 import os
 import re
 import secrets
+import time
 from collections import OrderedDict
 from threading import Lock
 from datetime import datetime
@@ -92,6 +93,12 @@ def create_app():
     password = os.environ["VIEWER_DEMO_PASSWORD"]
     if not re.fullmatch(r"[0-9a-f]{32,64}", password):
         raise ValueError("Invalid demo access password")
+    invite = os.environ.get("VIEWER_DEMO_INVITE_TOKEN", "")
+    invite_expiry_raw = os.environ.get("VIEWER_DEMO_INVITE_EXPIRY", "")
+    if invite or invite_expiry_raw:
+        if not digest(invite) or not re.fullmatch(r"[0-9]{1,12}", invite_expiry_raw):
+            raise ValueError("Invalid demo invitation configuration")
+    invite_expiry = int(invite_expiry_raw or "0")
     tiler = os.environ["TILER_INTERNAL_URL"].rstrip("/")
     root = Path(config["storage_path"]).resolve(strict=True)
     db = config["database_details"]
@@ -130,6 +137,7 @@ def create_app():
     # One worker serves this restricted demo. A new worker/allocation
     # invalidates previous browser sessions; never reuse the tiler token.
     browser_token = secrets.token_hex(32)
+    invite_browser_token = secrets.token_hex(32)
     cookie_name = "ddv_atlas_demo"
 
     def login_form(failed=False):
@@ -150,10 +158,13 @@ def create_app():
 
     @app.before_request
     def require_demo_access():
-        if request.endpoint == "demo_login":
+        if request.endpoint in ("demo_login", "demo_invite"):
             return None
         supplied = request.cookies.get(cookie_name, "")
         if hmac.compare_digest(supplied.encode(), browser_token.encode()):
+            return None
+        if (invite and time.time() < invite_expiry and
+                hmac.compare_digest(supplied.encode(), invite_browser_token.encode())):
             return None
         if request.path == "/" and request.method == "GET":
             return login_form()
@@ -166,13 +177,61 @@ def create_app():
         if (request.form.get("username") != "viewer" or
                 not hmac.compare_digest(request.form.get("password", "").encode(), password.encode())):
             return login_form(failed=True)
+        return signed_in(browser_token, 8 * 3600)
+
+    def signed_in(session_token, max_age):
         response = redirect("./", code=303)
         # Omit Path deliberately. The browser derives the cookie path from
         # the external /rnode/<host>/<port>/login URL, not the stripped
         # Flask route. Never set a domain-wide cookie or send it over HTTP.
-        response.set_cookie(cookie_name, browser_token, max_age=8 * 3600,
+        response.set_cookie(cookie_name, session_token, max_age=max_age,
                             secure=True, httponly=True, samesite="Strict",
                             path=None)
+        return response
+
+    @app.route("/invite", methods=["GET", "POST"])
+    def demo_invite():
+        if not invite or time.time() >= invite_expiry or request.args:
+            return jsonify(error="Invitation unavailable"), 404
+        if request.method == "POST":
+            if request.content_length is None or request.content_length > 4096:
+                return jsonify(error="Invalid invitation request"), 400
+            supplied = request.form.get("token", "")
+            if not digest(supplied) or not hmac.compare_digest(supplied, invite):
+                return jsonify(error="Invalid invitation"), 401
+            remaining = int(invite_expiry - time.time())
+            if remaining <= 0:
+                return jsonify(error="Invitation unavailable"), 404
+            return signed_in(invite_browser_token, remaining)
+
+        # A URL fragment is not transmitted in the HTTP request. Remove it
+        # before posting the credential in a same-origin form; no external
+        # resources or URL query parameters are needed.
+        nonce = secrets.token_hex(16)
+        html = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drone Data Viewer invitation</title></head>
+<body><p id="message">Opening Drone Data Viewer...</p>
+<form id="invite" method="post" action="./invite">
+<input type="hidden" name="token" id="token"></form>
+<noscript>JavaScript is required to open this invitation.</noscript>
+<script nonce="INVITE_NONCE">
+const token = location.hash.slice(1);
+history.replaceState(null, "", location.pathname);
+if (/^[0-9a-f]{64}$/.test(token)) {
+    document.getElementById("token").value = token;
+    document.getElementById("invite").submit();
+} else {
+    document.getElementById("message").textContent =
+        "Invitation missing. Sign in to SCINet first, then reopen the original link.";
+}
+</script></body></html>""".replace("INVITE_NONCE", nonce)
+        response = Response(html, mimetype="text/html")
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; script-src 'nonce-" + nonce +
+            "'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        )
         return response
 
     @app.errorhandler(PyMongoError)
@@ -181,6 +240,8 @@ def create_app():
 
     @app.after_request
     def no_cache(response):
+        if request.endpoint == "demo_invite":
+            response.headers["Referrer-Policy"] = "no-referrer"
         if (request.endpoint == "tile" and response.status_code in (200, 304)
                 and response.get_etag()[0] is not None):
             response.headers["Cache-Control"] = "private, max-age=0, must-revalidate"
