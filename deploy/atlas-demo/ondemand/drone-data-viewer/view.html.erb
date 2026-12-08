@@ -1,0 +1,31 @@
+<%
+  # Read the allocation's existing private invitation, not the operator password.
+  # Keep the credential out of connection.yml and ordinary HTTP request URLs.
+  job = defined?(session) && session.respond_to?(:job_id) ? session.job_id.to_s : ""
+  node = host.to_s
+  api_port = port.to_s
+  invitation = nil
+  if job.match?(/\A[0-9]+\z/) && api_port.match?(/\A[0-9]{1,5}\z/) &&
+      api_port.to_i.between?(1024, 65535) && node.match?(/\Aatlas-devel-[A-Za-z0-9.-]+\z/)
+    path = File.join(Dir.home, ".config", "drone-data-viewer", "atlas-demo",
+                     "invite-#{job}-#{api_port}")
+    begin
+      File.open(path, File::RDONLY | File::NOFOLLOW) do |file|
+        info = file.stat
+        if info.file? && info.uid == Process.uid && (info.mode & 0o077).zero?
+          value = file.read(66).to_s.chomp
+          invitation = value if value.match?(/\A[0-9a-f]{64}\z/)
+        end
+      end
+    rescue SystemCallError, IOError
+      # Older allocations or unavailable credentials retain manual sign-in.
+    end
+  end
+%>
+<% if invitation %>
+<p>Read-only demonstration. Connect directly using your private session invitation.</p>
+<a class="btn btn-primary" href="/rnode/<%= node %>/<%= api_port %>/invite#<%= invitation %>" target="_blank" rel="noopener noreferrer">Connect to Drone Data Viewer</a>
+<% else %>
+<p>Read-only demonstration. Automatic sign-in unavailable. Browser username: <code>viewer</code>. Use your private demonstration password.</p>
+<a class="btn btn-primary" href="/rnode/<%= host %>/<%= port %>/" target="_blank" rel="noopener noreferrer">Connect to Drone Data Viewer</a>
+<% end %>

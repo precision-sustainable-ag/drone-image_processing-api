@@ -1,0 +1,350 @@
+"""Read-only, single-flight Atlas OOD demonstration (not production API)."""
+import hashlib
+import json
+import hmac
+import os
+import re
+import secrets
+import time
+from collections import OrderedDict
+from threading import Lock
+from datetime import datetime
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import (HTTPRedirectHandler, ProxyHandler, Request,
+                            build_opener)
+from uuid import UUID
+
+import certifi
+from flask import Flask, Response, jsonify, redirect, request
+from pymongo import MongoClient
+from pymongo.errors import PyMongoError
+
+from frontend import register_frontend_routes
+
+FIELD = "publication.products.orthophoto"
+TILE_RENDER_VERSION = "rgb-png-256-webmercator-bilinear-v1"
+MAX_TILE_VALIDATORS = 4096
+SOURCE = "odm/code/odm_orthophoto/odm_orthophoto.tif"
+HEX = re.compile(r"[0-9a-f]{64}")
+TEXT_FIELDS = ("research_station", "camera_make", "camera_model",
+               "file_type", "comments", "pilot_name", "cloudiness",
+               "display_name")
+
+
+def canonical_uuid(value):
+    try:
+        return isinstance(value, str) and str(UUID(value)) == value
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def digest(value):
+    return isinstance(value, str) and HEX.fullmatch(value) is not None
+
+
+def resolve_product(row, root):
+    """Fail closed on unsupported or inconsistent publication descriptors."""
+    try:
+        product = row["publication"]["products"]["orthophoto"]
+        source = product["source"]
+        org, flight = row["organization_id"], row["flight_id"]
+        if not canonical_uuid(org) or not canonical_uuid(flight):
+            return None
+        if (type(product["schema_version"]) is not int or
+                product["schema_version"] != 1 or
+                type(product["policy_version"]) is not int or
+                product["policy_version"] != 1 or product["format"] != "cog" or
+                not digest(source["sha256"]) or not digest(product["sha256"]) or
+                source["relative_path"] != SOURCE or
+                row["artifacts"]["orthophoto"] != SOURCE or
+                not isinstance(product["size_bytes"], int) or
+                isinstance(product["size_bytes"], bool) or
+                product["size_bytes"] <= 0 or
+                not isinstance(product["validated_at"], datetime) or
+                not isinstance(product["published_at"], datetime)):
+            return None
+        path = ("publication/orthophoto/v1/" + source["sha256"] +
+                "/odm_orthophoto_cog.tif")
+        if product["relative_path"] != path:
+            return None
+        file = root / "site-id" / org / "flights" / flight / path
+        if (file.resolve(strict=True) != file or not file.is_file() or
+                file.stat().st_size != product["size_bytes"]):
+            return None
+        return {"organization_id": org, "flight_id": flight, "artifact": path}
+    except (KeyError, TypeError, AttributeError, ValueError, OSError, RuntimeError):
+        return None
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def create_app():
+    from config import config
+
+    org = os.environ["VIEWER_DEMO_ORGANIZATION_ID"]
+    flight = os.environ["VIEWER_DEMO_FLIGHT_ID"]
+    job = os.environ["VIEWER_DEMO_SLURM_JOB_ID"]
+    token = os.environ["TILER_SERVICE_TOKEN"]
+    password = os.environ["VIEWER_DEMO_PASSWORD"]
+    if not re.fullmatch(r"[0-9a-f]{32,64}", password):
+        raise ValueError("Invalid demo access password")
+    invite = os.environ.get("VIEWER_DEMO_INVITE_TOKEN", "")
+    invite_expiry_raw = os.environ.get("VIEWER_DEMO_INVITE_EXPIRY", "")
+    if invite or invite_expiry_raw:
+        if not digest(invite) or not re.fullmatch(r"[0-9]{1,12}", invite_expiry_raw):
+            raise ValueError("Invalid demo invitation configuration")
+    invite_expiry = int(invite_expiry_raw or "0")
+    tiler = os.environ["TILER_INTERNAL_URL"].rstrip("/")
+    root = Path(config["storage_path"]).resolve(strict=True)
+    db = config["database_details"]
+    parsed = urlsplit(tiler)
+    if (not canonical_uuid(org) or not canonical_uuid(flight) or
+            not re.fullmatch(r"[0-9]+", job) or not digest(token) or
+            parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or
+            parsed.netloc != f"127.0.0.1:{parsed.port}" or
+            not parsed.port or parsed.path or parsed.query or parsed.fragment or
+            db["database"] != "drone-pilot-atlas-sandbox" or
+            db["collection"] != "flight-information" or
+            not (root / "site-id").is_dir()):
+        raise ValueError("Invalid Atlas demonstration configuration")
+
+    app = Flask(__name__, static_folder=None)
+    client = MongoClient(db["connection_string"], tls=True,
+                         tlsCAFile=certifi.where(), serverSelectionTimeoutMS=5000,
+                         connectTimeoutMS=5000, socketTimeoutMS=5000)
+    collection = client[db["database"]][db["collection"]]
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    # Keep validators, not PNGs. One worker, shared by its request threads.
+    tile_validators = OrderedDict()
+    validator_lock = Lock()
+    identity = {"organization_id": org, "flight_id": flight,
+                "status": "processed", "processing.slurm_job_id": job,
+                "stages.odm.state": "succeeded",
+                "stages.ortho_intel.state": "succeeded"}
+
+    def lookup():
+        rows = list(collection.find(identity, {"_id": 0}).limit(2))
+        if len(rows) != 1:
+            return None, None
+        row = rows[0]
+        return row, resolve_product(row, root)
+
+    # One worker serves this restricted demo. A new worker/allocation
+    # invalidates previous browser sessions; never reuse the tiler token.
+    browser_token = secrets.token_hex(32)
+    invite_browser_token = secrets.token_hex(32)
+    cookie_name = "ddv_atlas_demo"
+
+    def login_form(failed=False):
+        message = "<p role='alert'>Invalid username or password.</p>" if failed else ""
+        html = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drone Data Viewer — Atlas demo</title></head>
+<body style="font-family:system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:1rem">
+<h1>Drone Data Viewer</h1><p>Atlas read-only demonstration</p>""" + message + """
+<form method="post" action="./login">
+<p><label>Username<br><input name="username" autocomplete="username" value="viewer" required></label></p>
+<p><label>Password<br><input name="password" type="password" autocomplete="current-password" required></label></p>
+<button type="submit">Sign in</button></form></body></html>"""
+        response = Response(html, status=401 if failed else 200, mimetype="text/html")
+        response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        return response
+
+    @app.before_request
+    def require_demo_access():
+        if request.endpoint in ("demo_login", "demo_invite"):
+            return None
+        supplied = request.cookies.get(cookie_name, "")
+        if hmac.compare_digest(supplied.encode(), browser_token.encode()):
+            return None
+        if (invite and time.time() < invite_expiry and
+                hmac.compare_digest(supplied.encode(), invite_browser_token.encode())):
+            return None
+        if request.path == "/" and request.method == "GET":
+            return login_form()
+        return jsonify(error="Demo authentication required"), 401
+
+    @app.post("/login")
+    def demo_login():
+        if request.content_length is None or request.content_length > 4096:
+            return jsonify(error="Invalid login request"), 400
+        if (request.form.get("username") != "viewer" or
+                not hmac.compare_digest(request.form.get("password", "").encode(), password.encode())):
+            return login_form(failed=True)
+        return signed_in(browser_token, 8 * 3600)
+
+    def signed_in(session_token, max_age):
+        response = redirect("./", code=303)
+        # Omit Path deliberately. The browser derives the cookie path from
+        # the external /rnode/<host>/<port>/login URL, not the stripped
+        # Flask route. Never set a domain-wide cookie or send it over HTTP.
+        response.set_cookie(cookie_name, session_token, max_age=max_age,
+                            secure=True, httponly=True, samesite="Strict",
+                            path=None)
+        return response
+
+    @app.route("/invite", methods=["GET", "POST"])
+    def demo_invite():
+        if not invite or time.time() >= invite_expiry or request.args:
+            return jsonify(error="Invitation unavailable"), 404
+        if request.method == "POST":
+            if request.content_length is None or request.content_length > 4096:
+                return jsonify(error="Invalid invitation request"), 400
+            supplied = request.form.get("token", "")
+            if not digest(supplied) or not hmac.compare_digest(supplied, invite):
+                return jsonify(error="Invalid invitation"), 401
+            remaining = int(invite_expiry - time.time())
+            if remaining <= 0:
+                return jsonify(error="Invitation unavailable"), 404
+            return signed_in(invite_browser_token, remaining)
+
+        # A URL fragment is not transmitted in the HTTP request. Remove it
+        # before posting the credential in a same-origin form; no external
+        # resources or URL query parameters are needed.
+        nonce = secrets.token_hex(16)
+        html = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drone Data Viewer invitation</title></head>
+<body><p id="message">Opening Drone Data Viewer...</p>
+<form id="invite" method="post" action="./invite">
+<input type="hidden" name="token" id="token"></form>
+<noscript>JavaScript is required to open this invitation.</noscript>
+<script nonce="INVITE_NONCE">
+const token = location.hash.slice(1);
+history.replaceState(null, "", location.pathname);
+if (/^[0-9a-f]{64}$/.test(token)) {
+    document.getElementById("token").value = token;
+    document.getElementById("invite").submit();
+} else {
+    document.getElementById("message").textContent =
+        "Invitation missing. Sign in to SCINet first, then reopen the original link.";
+}
+</script></body></html>""".replace("INVITE_NONCE", nonce)
+        response = Response(html, mimetype="text/html")
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; script-src 'nonce-" + nonce +
+            "'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        )
+        return response
+
+    @app.errorhandler(PyMongoError)
+    def database_error(_exc):
+        return jsonify(error="Flight catalog unavailable"), 503
+
+    @app.after_request
+    def no_cache(response):
+        if request.endpoint == "demo_invite":
+            response.headers["Referrer-Policy"] = "no-referrer"
+        if (request.endpoint == "tile" and response.status_code in (200, 304)
+                and response.get_etag()[0] is not None):
+            response.headers["Cache-Control"] = "private, max-age=0, must-revalidate"
+            response.vary.add("Cookie")
+        else:
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.get("/ping")
+    def ping():
+        return jsonify(status="healthy", mode="atlas-demo")
+
+    @app.get("/flight-list")
+    def flight_list():
+        row, reference = lookup()
+        if not reference:
+            return jsonify(flights={})
+        timestamp = row.get("mission_start_time")
+        if not isinstance(timestamp, datetime):
+            return jsonify(flights={})
+        details = {key: row.get(key) if isinstance(row.get(key), str) else ""
+                   for key in TEXT_FIELDS}
+        details["comments"] = details["comments"][:256]
+        details.update(flight_id=flight, mission_start_time=str(timestamp),
+                       view_only=True)
+        return jsonify(flights={flight: details})
+
+    def proxy(flight_id, endpoint, mime, limit):
+        if flight_id != flight or request.args:
+            return jsonify(error="Not available"), 404
+        row, reference = lookup()
+        if not reference:
+            return jsonify(error="Not available"), 404
+
+        cache_key = None
+        if mime == "image/png":
+            product = row["publication"]["products"]["orthophoto"]
+            cache_key = (
+                TILE_RENDER_VERSION, reference["organization_id"],
+                reference["flight_id"], reference["artifact"],
+                product["sha256"], product["policy_version"], endpoint,
+            )
+            # The publication contract requires immutable artifacts. Scope
+            # validators to a previously successful render, so an unknown
+            # or out-of-coverage tile cannot produce a speculative 304.
+            with validator_lock:
+                known = tile_validators.get(cache_key)
+                if known is not None:
+                    tile_validators.move_to_end(cache_key)
+            if known is not None and request.if_none_match.contains_weak(known):
+                response = Response(status=304)
+                response.set_etag(known, weak=True)
+                return response
+
+        req = Request(tiler + endpoint + "?" + urlencode(reference),
+                      headers={"Authorization": "Bearer " + token})
+        try:
+            with opener.open(req, timeout=15) as upstream:
+                if upstream.status != 200 or upstream.headers.get_content_type() != mime:
+                    return jsonify(error="Raster service unavailable"), 502
+                body = upstream.read(limit + 1)
+                if len(body) > limit:
+                    return jsonify(error="Raster response too large"), 502
+                if mime == "application/json":
+                    meta = json.loads(body)
+                    keys = ("geographic_bounds", "minzoom", "maxzoom",
+                            "crs", "width", "height", "band_count")
+                    return jsonify({key: meta[key] for key in keys})
+                if not body.startswith(b"\x89PNG\r\n\x1a\n"):
+                    return jsonify(error="Invalid raster response"), 502
+                # Include the actual rendered bytes and publication/render
+                # identity. A changed representation gets a new validator.
+                etag = hashlib.sha256(
+                    json.dumps(cache_key, separators=(",", ":")).encode("utf-8")
+                    + b"\x00" + body
+                ).hexdigest()
+                with validator_lock:
+                    tile_validators[cache_key] = etag
+                    tile_validators.move_to_end(cache_key)
+                    while len(tile_validators) > MAX_TILE_VALIDATORS:
+                        tile_validators.popitem(last=False)
+                if request.if_none_match.contains_weak(etag):
+                    response = Response(status=304)
+                else:
+                    response = Response(body, mimetype=mime)
+                response.set_etag(etag, weak=True)
+                return response
+        except HTTPError as exc:
+            code = exc.code
+            exc.close()
+            return jsonify(error="Raster unavailable"), code if code in (400, 404, 422) else 502
+        except (URLError, OSError, ValueError, KeyError, TypeError):
+            return jsonify(error="Raster service unavailable"), 502
+
+    @app.get("/tiler/flights/<flight_id>/orthophoto/metadata")
+    def metadata(flight_id):
+        return proxy(flight_id, "/metadata", "application/json", 65536)
+
+    @app.get("/tiler/flights/<flight_id>/orthophoto/tiles/<int:z>/<int:x>/<int:y>.png")
+    def tile(flight_id, z, x, y):
+        if not 0 <= z <= 30 or not (0 <= x < 2**z and 0 <= y < 2**z):
+            return jsonify(error="Invalid tile coordinates"), 400
+        return proxy(flight_id, f"/tiles/{z}/{x}/{y}.png", "image/png", 1048576)
+
+    register_frontend_routes(app, config["frontend_dir"])
+    return app
