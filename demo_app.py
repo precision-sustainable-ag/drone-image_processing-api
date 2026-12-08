@@ -1,0 +1,185 @@
+"""Read-only, single-flight Atlas OOD demonstration (not production API)."""
+import json
+import os
+import re
+from datetime import datetime
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import (HTTPRedirectHandler, ProxyHandler, Request,
+                            build_opener)
+from uuid import UUID
+
+import certifi
+from flask import Flask, Response, jsonify, request
+from pymongo import MongoClient
+from pymongo.errors import PyMongoError
+
+from frontend import register_frontend_routes
+
+FIELD = "publication.products.orthophoto"
+SOURCE = "odm/code/odm_orthophoto/odm_orthophoto.tif"
+HEX = re.compile(r"[0-9a-f]{64}")
+TEXT_FIELDS = ("research_station", "camera_make", "camera_model",
+               "file_type", "comments", "pilot_name", "cloudiness",
+               "display_name")
+
+
+def canonical_uuid(value):
+    try:
+        return isinstance(value, str) and str(UUID(value)) == value
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def digest(value):
+    return isinstance(value, str) and HEX.fullmatch(value) is not None
+
+
+def resolve_product(row, root):
+    """Fail closed on unsupported or inconsistent publication descriptors."""
+    try:
+        product = row["publication"]["products"]["orthophoto"]
+        source = product["source"]
+        org, flight = row["organization_id"], row["flight_id"]
+        if not canonical_uuid(org) or not canonical_uuid(flight):
+            return None
+        if (type(product["schema_version"]) is not int or
+                product["schema_version"] != 1 or
+                type(product["policy_version"]) is not int or
+                product["policy_version"] != 1 or product["format"] != "cog" or
+                not digest(source["sha256"]) or not digest(product["sha256"]) or
+                source["relative_path"] != SOURCE or
+                row["artifacts"]["orthophoto"] != SOURCE or
+                type(product["size_bytes"]) is not int or
+                product["size_bytes"] <= 0 or
+                not isinstance(product["validated_at"], datetime) or
+                not isinstance(product["published_at"], datetime)):
+            return None
+        path = ("publication/orthophoto/v1/" + source["sha256"] +
+                "/odm_orthophoto_cog.tif")
+        if product["relative_path"] != path:
+            return None
+        file = root / "site-id" / org / "flights" / flight / path
+        if (file.resolve(strict=True) != file or not file.is_file() or
+                file.stat().st_size != product["size_bytes"]):
+            return None
+        return {"organization_id": org, "flight_id": flight, "artifact": path}
+    except (KeyError, TypeError, AttributeError, ValueError, OSError, RuntimeError):
+        return None
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def create_app():
+    from config import config
+
+    org = os.environ["VIEWER_DEMO_ORGANIZATION_ID"]
+    flight = os.environ["VIEWER_DEMO_FLIGHT_ID"]
+    job = os.environ["VIEWER_DEMO_SLURM_JOB_ID"]
+    token = os.environ["TILER_SERVICE_TOKEN"]
+    tiler = os.environ["TILER_INTERNAL_URL"].rstrip("/")
+    root = Path(config["storage_path"]).resolve(strict=True)
+    db = config["database_details"]
+    parsed = urlsplit(tiler)
+    if (not canonical_uuid(org) or not canonical_uuid(flight) or
+            not re.fullmatch(r"[0-9]+", job) or not digest(token) or
+            parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or
+            parsed.netloc != f"127.0.0.1:{parsed.port}" or
+            not parsed.port or parsed.path or parsed.query or parsed.fragment or
+            db["database"] != "drone-pilot-atlas-sandbox" or
+            db["collection"] != "flight-information" or
+            not (root / "site-id").is_dir()):
+        raise ValueError("Invalid Atlas demonstration configuration")
+
+    app = Flask(__name__, static_folder=None)
+    client = MongoClient(db["connection_string"], tls=True,
+                         tlsCAFile=certifi.where(), serverSelectionTimeoutMS=5000,
+                         connectTimeoutMS=5000, socketTimeoutMS=5000)
+    collection = client[db["database"]][db["collection"]]
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    identity = {"organization_id": org, "flight_id": flight,
+                "status": "processed", "processing.slurm_job_id": job,
+                "stages.odm.state": "succeeded",
+                "stages.ortho_intel.state": "succeeded"}
+
+    def lookup():
+        rows = list(collection.find(identity, {"_id": 0}).limit(2))
+        if len(rows) != 1:
+            return None, None
+        row = rows[0]
+        return row, resolve_product(row, root)
+
+    @app.errorhandler(PyMongoError)
+    def database_error(_exc):
+        return jsonify(error="Flight catalog unavailable"), 503
+
+    @app.after_request
+    def no_cache(response):
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.get("/ping")
+    def ping():
+        return jsonify(status="healthy", mode="atlas-demo")
+
+    @app.get("/flight-list")
+    def flight_list():
+        row, reference = lookup()
+        if not reference:
+            return jsonify(flights={})
+        timestamp = row.get("mission_start_time")
+        if not isinstance(timestamp, datetime):
+            return jsonify(flights={})
+        details = {key: row.get(key) if isinstance(row.get(key), str) else ""
+                   for key in TEXT_FIELDS}
+        details["comments"] = details["comments"][:256]
+        details.update(flight_id=flight, mission_start_time=str(timestamp),
+                       view_only=True)
+        return jsonify(flights={flight: details})
+
+    def proxy(flight_id, endpoint, mime, limit):
+        if flight_id != flight or request.args:
+            return jsonify(error="Not available"), 404
+        _, reference = lookup()
+        if not reference:
+            return jsonify(error="Not available"), 404
+        req = Request(tiler + endpoint + "?" + urlencode(reference),
+                      headers={"Authorization": "Bearer " + token})
+        try:
+            with opener.open(req, timeout=15) as upstream:
+                if upstream.status != 200 or upstream.headers.get_content_type() != mime:
+                    return jsonify(error="Raster service unavailable"), 502
+                body = upstream.read(limit + 1)
+                if len(body) > limit:
+                    return jsonify(error="Raster response too large"), 502
+                if mime == "application/json":
+                    meta = json.loads(body)
+                    keys = ("geographic_bounds", "minzoom", "maxzoom",
+                            "crs", "width", "height", "band_count")
+                    return jsonify({key: meta[key] for key in keys})
+                if not body.startswith(b"\x89PNG\r\n\x1a\n"):
+                    return jsonify(error="Invalid raster response"), 502
+                return Response(body, mimetype=mime)
+        except HTTPError as exc:
+            code = exc.code
+            exc.close()
+            return jsonify(error="Raster unavailable"), code if code in (400, 404, 422) else 502
+        except (URLError, OSError, ValueError, KeyError, TypeError):
+            return jsonify(error="Raster service unavailable"), 502
+
+    @app.get("/tiler/flights/<flight_id>/orthophoto/metadata")
+    def metadata(flight_id):
+        return proxy(flight_id, "/metadata", "application/json", 65536)
+
+    @app.get("/tiler/flights/<flight_id>/orthophoto/tiles/<int:z>/<int:x>/<int:y>.png")
+    def tile(flight_id, z, x, y):
+        if not 0 <= z <= 30 or not (0 <= x < 2**z and 0 <= y < 2**z):
+            return jsonify(error="Invalid tile coordinates"), 400
+        return proxy(flight_id, f"/tiles/{z}/{x}/{y}.png", "image/png", 1048576)
+
+    register_frontend_routes(app, config["frontend_dir"])
+    return app
