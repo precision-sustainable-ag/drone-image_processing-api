@@ -65,7 +65,7 @@ trap 'exit 143' TERM
     export APPTAINERENV_TILER_SERVICE_TOKEN="$token"
     export APPTAINERENV_PORT="$internal"
     exec apptainer exec --cleanenv --bind "$mount" \
-        docker://python:3.14-bookworm "$venv_tiler/bin/python" main.py
+        "$project/drone-data-viewer-images/python-3.14-bookworm.sif" "$venv_tiler/bin/python" main.py
 ) > "$logdir/tiler.log" 2>&1 &
 tiler_pid=$!
 ready=0
@@ -101,7 +101,7 @@ fi
     export APPTAINERENV_VIEWER_DEMO_PASSWORD="$password"
     export APPTAINERENV_TILER_INTERNAL_URL="http://127.0.0.1:$internal"
     exec apptainer exec --cleanenv --bind "$mount" \
-        docker://python:3.11-bookworm "$venv_api/bin/python" -m gunicorn \
+        "$project/drone-data-viewer-images/python-3.11-bookworm.sif" "$venv_api/bin/python" -m gunicorn \
         --bind "$bind:$port" --workers 1 --threads 4 --timeout 60 \
         'demo_app:create_app()'
 ) > "$logdir/api.log" 2>&1 &
