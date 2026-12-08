@@ -1,0 +1,7 @@
+---
+name: Drone Data Viewer (Atlas demo)
+category: Interactive Apps
+subcategory: Servers
+role: batch_connect
+description: |
+  Read-only Sandhills orthophoto demonstration on Atlas.
