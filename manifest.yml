@@ -1,0 +1,6 @@
+---
+name: "Drone Data Viewer"
+description: "Web application for viewing and processing drone imagery data"
+category: "Interactive Apps"
+subcategory: "Custom Applications"
+version: "1.0.0"
