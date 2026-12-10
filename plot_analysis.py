@@ -138,7 +138,8 @@ def parse_grid(body):
 
 def _signature(path):
     stat = path.stat()
-    return {"size_bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+    # Nanosecond timestamps exceed JavaScript's safe integer range.
+    return {"size_bytes": stat.st_size, "mtime_ns": str(stat.st_mtime_ns)}
 
 
 def analyze_plots(paths, features, source_sha256):

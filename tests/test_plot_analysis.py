@@ -88,6 +88,17 @@ class PlotAnalysisTests(unittest.TestCase):
             "gli_valid_pixels": 3, "vari_valid_pixels": 3})
         self.assertEqual(provenance["crs"], self.crs)
 
+    def test_provenance_preserves_exact_nanosecond_timestamps(self):
+        import json
+        import os
+        timestamp = 1796054837214086701
+        os.utime(self.paths["gli"], ns=(timestamp, timestamp))
+        _, provenance = analyze_plots(self.paths, [self.diamond()], "a" * 64)
+        actual = self.paths["gli"].stat().st_mtime_ns
+        self.assertGreater(actual, 2**53 - 1)
+        restored = json.loads(json.dumps(provenance))
+        self.assertEqual(restored["artifacts"]["gli"]["mtime_ns"], str(actual))
+
     def test_alignment_mismatch_fails_closed(self):
         profile = dict(self.profile, transform=from_origin(600001, 3900000, 1, 1))
         with rasterio.open(self.paths["vari"], "w", count=1, dtype="float32", **profile) as ds:
