@@ -174,6 +174,107 @@ class DemoTests(unittest.TestCase):
         request_upstream.return_value.__enter__.return_value = upstream
         return app, client, col, request_upstream
 
+    def discovery_fixture(self):
+        self.row["mission_start_time"] = datetime(2024, 5, 16, 23, 59, 59)
+        self.row["flight_bounding_box_3857"] = [
+            [10, 10], [20, 10], [20, 20], [10, 20]
+        ]
+        app, client, col, upstream = self.cache_fixture()
+        query = {
+            "start_date": "2024-05-01",
+            "end_date": "2024-05-16",
+            "polygon_coordinates": [[[15, 15], [25, 15], [25, 25],
+                                     [15, 25], [15, 15]]],
+        }
+        return app, client, col, upstream, query
+
+    def test_discovery_matches_inclusive_dates_and_overlap(self):
+        app, client, col, upstream, query = self.discovery_fixture()
+        response = client.post("/flight-list", json=query,
+                               base_url="https://localhost")
+        self.assertEqual(response.status_code, 200)
+        details = response.json["flights"][FLIGHT]
+        self.assertTrue(details["view_only"])
+        self.assertNotIn("flight_bounding_box_3857", details)
+        self.assertNotIn("cog_path", details)
+        lookup = col.find.call_args.args[0]
+        self.assertEqual(lookup["organization_id"], ORG)
+        self.assertEqual(lookup["flight_id"], FLIGHT)
+        self.assertEqual(lookup["processing.slurm_job_id"], "123")
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertEqual(client.get("/flight-list",
+                                    base_url="https://localhost").json,
+                         response.json)
+        upstream.assert_not_called()
+
+    def test_discovery_excludes_nonmatching_flights(self):
+        app, client, col, upstream, query = self.discovery_fixture()
+        for changes in (
+            {"start_date": "2024-05-17", "end_date": "2024-05-30"},
+            {"end_date": "2024-05-15"},
+            {"polygon_coordinates": [[[21, 21], [25, 21], [25, 25], [21, 25]]]},
+        ):
+            with self.subTest(changes=changes):
+                response = client.post("/flight-list", json=query | changes,
+                                       base_url="https://localhost")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json, {"flights": {}})
+        for geometry in (None, [[0, 0], [1, 1]], [[0, 0]] * 4):
+            with self.subTest(geometry=geometry):
+                self.row["flight_bounding_box_3857"] = geometry
+                response = client.post("/flight-list", json=query,
+                                       base_url="https://localhost")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json, {"flights": {}})
+        upstream.assert_not_called()
+
+    def test_discovery_rejects_malformed_requests(self):
+        app, client, col, upstream, query = self.discovery_fixture()
+        col.find.reset_mock()
+        for changes in (
+            {"start_date": "2024-02-30"},
+            {"start_date": "2024-05-17"},
+            {"end_date": "2024-05-16T00:00:00Z"},
+            {"polygon_coordinates": []},
+            {"polygon_coordinates": [[[0, 0]] * 4]},
+            {"polygon_coordinates": [[[0, 0], [1, 1], [0, 1], [1, 0]]]},
+            {"polygon_coordinates": [[[0, 0], [2, 0], [1, 1], [0, 1]]]},
+            {"polygon_coordinates": [[[0, 0], [1, 0], [1, True], [0, 1]]]},
+            {"polygon_coordinates": [[[0, 0], [1, 0], [1, 1], [0, 2e7 + 1e6]]]},
+            {"organization_id": "other"},
+        ):
+            with self.subTest(changes=changes):
+                response = client.post("/flight-list", json=query | changes,
+                                       base_url="https://localhost")
+                self.assertEqual(response.status_code, 400)
+        for body in ("{", "null", " " * 4097):
+            response = client.post("/flight-list", data=body,
+                                   content_type="application/json",
+                                   base_url="https://localhost")
+            self.assertEqual(response.status_code, 400)
+        col.find.assert_not_called()
+        upstream.assert_not_called()
+
+    def test_discovery_requires_authorized_published_flight(self):
+        app, client, col, upstream, query = self.discovery_fixture()
+        col.find.reset_mock()
+        self.assertEqual(app.test_client().post(
+            "/flight-list", json=query).status_code, 401)
+        col.find.assert_not_called()
+        for rows in ([], [self.row, self.row]):
+            col.find.return_value.limit.return_value = rows
+            response = client.post("/flight-list", json=query,
+                                   base_url="https://localhost")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json, {"flights": {}})
+        col.find.return_value.limit.return_value = [self.row]
+        self.product(self.row)["policy_version"] = 99
+        response = client.post("/flight-list", json=query,
+                               base_url="https://localhost")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json, {"flights": {}})
+        upstream.assert_not_called()
+
     def test_tile_cache_revalidation(self):
         app, client, col, upstream = self.cache_fixture()
         url = BASE + "/tiles/18/73042/103669.png"
