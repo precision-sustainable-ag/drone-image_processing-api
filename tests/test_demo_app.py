@@ -116,7 +116,7 @@ class DemoTests(unittest.TestCase):
             self.assertEqual(query["processing.slurm_job_id"], "123")
             self.assertEqual(client.get(BASE + "/metadata?artifact=bad").status_code, 404)
             self.assertEqual(client.get("/tiler/flights/other/orthophoto/metadata").status_code, 404)
-            self.assertEqual(client.post("/export-images").status_code, 405)
+            self.assertEqual(client.post("/export-images").status_code, 400)
             self.assertEqual(client.get(BASE + "/tiles/18/999999/0.png").status_code, 400)
             opener.return_value.open.assert_not_called()
 
@@ -273,6 +273,37 @@ class DemoTests(unittest.TestCase):
                                base_url="https://localhost")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json, {"flights": {}})
+        upstream.assert_not_called()
+
+    def test_export_route_auth_scope_and_archive(self):
+        import io
+        from test_plot_analysis import feature
+        app, client, col, upstream = self.cache_fixture()
+        body = {"flight_id": FLIGHT, "features": [
+            feature("one", [[0,0],[1,0],[1,1],[0,1],[0,0]])]}
+        origin = "https://localhost"
+        col.find.reset_mock()
+        self.assertEqual(app.test_client().post("/export-images", json=body,
+                                                base_url=origin).status_code, 401)
+        self.assertEqual(client.post("/export-images",
+            json=body | {"flight_id":"other"}, base_url=origin).status_code, 404)
+        self.assertEqual(client.post("/export-images",
+            json=body | {"features":[]}, base_url=origin).status_code, 400)
+        col.find.assert_not_called()
+        with patch("demo_app.export_plot_images") as export:
+            export.return_value = io.BytesIO(b"zip fixture")
+            response = client.post("/export-images", json=body, base_url=origin)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.mimetype, "application/zip")
+            self.assertIn("plot_images.zip", response.headers["Content-Disposition"])
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(response.data, b"zip fixture")
+            self.assertEqual(export.call_args.args[0], self.file)
+            response.close()
+            col.find.return_value.limit.return_value = []
+            self.assertEqual(client.post("/export-images", json=body,
+                                         base_url=origin).status_code, 404)
+            export.assert_called_once()
         upstream.assert_not_called()
 
     def test_grid_route_auth_scope_and_metadata(self):

@@ -55,13 +55,7 @@ def _coord(p):
                 for x in p) and abs(p[1]) < 85.05112878)
 
 
-def parse_grid(body):
-    if not isinstance(body, dict) or set(body) != {
-        "flight_id", "coordinate_features", "field_features",
-        "data_collection_method", "grid_dimensions"
-    }:
-        raise InvalidGrid("Invalid grid request")
-    collection = body["coordinate_features"]
+def parse_plot_features(collection):
     if (not isinstance(collection, dict) or collection.get("type") != "FeatureCollection"
             or set(collection) != {"type", "features"}
             or not isinstance(collection.get("features"), list)
@@ -100,6 +94,16 @@ def parse_grid(body):
         seen_numbers.add(number)
         out.append({"type": "Feature", "id": key, "geometry": geom,
                     "properties": {"id": key, "plot_num": number, "name": name}})
+    return out
+
+
+def parse_grid(body):
+    if not isinstance(body, dict) or set(body) != {
+        "flight_id", "coordinate_features", "field_features",
+        "data_collection_method", "grid_dimensions"
+    }:
+        raise InvalidGrid("Invalid grid request")
+    out = parse_plot_features(body["coordinate_features"])
     method = body["data_collection_method"]
     dims = body["grid_dimensions"]
     if (not isinstance(method, dict) or set(method) != {"pattern", "start_point"}
