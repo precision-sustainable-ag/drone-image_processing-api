@@ -22,6 +22,7 @@ from pymongo import MongoClient
 from pymongo.errors import PyMongoError
 
 from frontend import register_frontend_routes
+from mission_discovery import matches_discovery, parse_discovery
 
 FIELD = "publication.products.orthophoto"
 TILE_RENDER_VERSION = "rgb-png-256-webmercator-bilinear-v1"
@@ -254,10 +255,20 @@ if (/^[0-9a-f]{64}$/.test(token)) {
     def ping():
         return jsonify(status="healthy", mode="atlas-demo")
 
-    @app.get("/flight-list")
+    @app.route("/flight-list", methods=["GET", "POST"])
     def flight_list():
+        selection = None
+        if request.method == "POST":
+            if (request.args or request.content_length is None or
+                    request.content_length > 4096 or not request.is_json):
+                return jsonify(error="Invalid discovery request"), 400
+            try:
+                selection = parse_discovery(request.get_json(silent=True))
+            except ValueError:
+                return jsonify(error="Invalid discovery request"), 400
         row, reference = lookup()
-        if not reference:
+        if not reference or (selection is not None and
+                             not matches_discovery(row, selection)):
             return jsonify(flights={})
         timestamp = row.get("mission_start_time")
         if not isinstance(timestamp, datetime):
