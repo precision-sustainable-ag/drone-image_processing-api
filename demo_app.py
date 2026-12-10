@@ -17,12 +17,16 @@ from urllib.request import (HTTPRedirectHandler, ProxyHandler, Request,
 from uuid import UUID
 
 import certifi
-from flask import Flask, Response, jsonify, redirect, request
+from flask import Flask, Response, jsonify, redirect, request, send_file
 from pymongo import MongoClient
 from pymongo.errors import PyMongoError
 
 from frontend import register_frontend_routes
 from mission_discovery import matches_discovery, parse_discovery
+from plot_analysis import (MAX_BODY, InvalidGrid, UnavailableRaster,
+                           analyze_plots, parse_grid, parse_plot_features, resolve_analysis_paths)
+from plot_export import export_plot_images
+from rasterio.errors import RasterioError
 
 FIELD = "publication.products.orthophoto"
 TILE_RENDER_VERSION = "rgb-png-256-webmercator-bilinear-v1"
@@ -123,6 +127,7 @@ def create_app():
     # Keep validators, not PNGs. One worker, shared by its request threads.
     tile_validators = OrderedDict()
     validator_lock = Lock()
+    analysis_lock = Lock()
     identity = {"organization_id": org, "flight_id": flight,
                 "status": "processed", "processing.slurm_job_id": job,
                 "stages.odm.state": "succeeded",
@@ -273,12 +278,90 @@ if (/^[0-9a-f]{64}$/.test(token)) {
         timestamp = row.get("mission_start_time")
         if not isinstance(timestamp, datetime):
             return jsonify(flights={})
+        details = flight_details(row)
+        return jsonify(flights={flight: details})
+
+    def flight_details(row):
+        timestamp = row.get("mission_start_time")
         details = {key: row.get(key) if isinstance(row.get(key), str) else ""
                    for key in TEXT_FIELDS}
         details["comments"] = details["comments"][:256]
         details.update(flight_id=flight, mission_start_time=str(timestamp),
                        view_only=True)
-        return jsonify(flights={flight: details})
+        return details
+
+    @app.post("/set-grid")
+    def set_grid():
+        if (request.args or request.content_length is None or
+                request.content_length > MAX_BODY or not request.is_json):
+            return jsonify(error="Invalid grid request"), 400
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify(error="Invalid grid request"), 400
+        if body.get("flight_id") != flight:
+            return jsonify(error="Not available"), 404
+        try:
+            features, study = parse_grid(body)
+        except InvalidGrid as exc:
+            return jsonify(error=str(exc)), 400
+        row, reference = lookup()
+        if not reference or not isinstance(row.get("mission_start_time"), datetime):
+            return jsonify(error="Not available"), 404
+        if not analysis_lock.acquire(blocking=False):
+            return jsonify(error="Analysis busy; retry shortly"), 429
+        try:
+            paths = resolve_analysis_paths(row, root)
+            result, provenance = analyze_plots(paths, features,
+                row["publication"]["products"]["orthophoto"]["source"]["sha256"])
+            return jsonify(status="success", flight_details=flight_details(row),
+                           features=result, field_features=study,
+                           grid_id="feature not added", analysis=provenance)
+        except InvalidGrid as exc:
+            return jsonify(error=str(exc)), 400
+        except (UnavailableRaster, RasterioError, OSError):
+            return jsonify(error="Analysis rasters unavailable or incompatible"), 422
+        finally:
+            analysis_lock.release()
+
+    @app.post("/export-images")
+    def export_images():
+        if (request.args or request.content_length is None or
+                request.content_length > MAX_BODY or not request.is_json):
+            return jsonify(error="Invalid export request"), 400
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or set(body) != {"flight_id", "features"}:
+            return jsonify(error="Invalid export request"), 400
+        if body["flight_id"] != flight:
+            return jsonify(error="Not available"), 404
+        try:
+            features = parse_plot_features({"type": "FeatureCollection",
+                                            "features": body["features"]})
+        except InvalidGrid as exc:
+            return jsonify(error=str(exc)), 400
+        row, reference = lookup()
+        if not reference:
+            return jsonify(error="Not available"), 404
+        if not analysis_lock.acquire(blocking=False):
+            return jsonify(error="Analysis or export busy; retry shortly"), 429
+        archive = None
+        try:
+            path = (root / "site-id" / reference["organization_id"] /
+                    "flights" / reference["flight_id"] / reference["artifact"])
+            archive = export_plot_images(path, features)
+            response = send_file(archive, mimetype="application/zip",
+                                 as_attachment=True, download_name="plot_images.zip",
+                                 conditional=False, max_age=0)
+            return response
+        except InvalidGrid as exc:
+            if archive is not None:
+                archive.close()
+            return jsonify(error=str(exc)), 400
+        except (UnavailableRaster, RasterioError, OSError):
+            if archive is not None:
+                archive.close()
+            return jsonify(error="Plot image export unavailable"), 422
+        finally:
+            analysis_lock.release()
 
     def proxy(flight_id, endpoint, mime, limit):
         if flight_id != flight or request.args:
