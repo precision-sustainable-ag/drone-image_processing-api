@@ -275,6 +275,34 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(response.json, {"flights": {}})
         upstream.assert_not_called()
 
+    def test_grid_route_auth_scope_and_metadata(self):
+        app, client, col, upstream = self.cache_fixture()
+        from test_plot_analysis import payload, feature
+        body = payload([feature("one", [[0,0],[1,0],[1,1],[0,1],[0,0]])])
+        body["flight_id"] = FLIGHT
+        url = "/set-grid"
+        origin = "https://localhost"
+        col.find.reset_mock()
+        self.assertEqual(app.test_client().post(url, json=body, base_url=origin).status_code, 401)
+        self.assertEqual(client.post(url, json=body | {"flight_id":"other"}, base_url=origin).status_code, 404)
+        self.assertEqual(client.post(url, json=body | {"field_features":{}}, base_url=origin).status_code, 400)
+        col.find.assert_not_called()
+        self.assertEqual(client.post(url, json=body, base_url=origin).status_code, 422)
+        with patch("demo_app.resolve_analysis_paths") as resolve, patch("demo_app.analyze_plots") as analyze:
+            analyze.return_value = (body["coordinate_features"], {"policy":"test"})
+            response = client.post(url, json=body, base_url=origin)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json["field_features"]["harvest_date"], "2024-07-30")
+            self.assertEqual(response.json["features"]["features"][0]["id"], "one")
+            self.assertNotIn("cog_path", response.json["flight_details"])
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            resolve.assert_called_once()
+            analyze.assert_called_once()
+            col.find.return_value.limit.return_value = []
+            self.assertEqual(client.post(url, json=body, base_url=origin).status_code, 404)
+            analyze.assert_called_once()
+        upstream.assert_not_called()
+
     def test_tile_cache_revalidation(self):
         app, client, col, upstream = self.cache_fixture()
         url = BASE + "/tiles/18/73042/103669.png"
