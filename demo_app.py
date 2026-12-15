@@ -1,4 +1,4 @@
-"""Read-only, single-flight Atlas OOD demonstration (not production API)."""
+"""Read-only Atlas OOD demo and bounded sandbox catalog (not production API)."""
 import hashlib
 import json
 import hmac
@@ -26,11 +26,13 @@ from mission_discovery import matches_discovery, parse_discovery
 from plot_analysis import (MAX_BODY, InvalidGrid, UnavailableRaster,
                            analyze_plots, parse_grid, parse_plot_features, resolve_analysis_paths)
 from plot_export import export_plot_images
+from publication_readiness import PublicationNotReady, validate_publication
 from rasterio.errors import RasterioError
 
 FIELD = "publication.products.orthophoto"
 TILE_RENDER_VERSION = "rgb-png-256-webmercator-bilinear-v1"
 MAX_TILE_VALIDATORS = 4096
+MAX_SANDBOX_FLIGHTS = 16
 SOURCE = "odm/code/odm_orthophoto/odm_orthophoto.tif"
 HEX = re.compile(r"[0-9a-f]{64}")
 TEXT_FIELDS = ("research_station", "camera_make", "camera_model",
@@ -83,6 +85,36 @@ def resolve_product(row, root):
         return None
 
 
+def flight_scope():
+    """Read only trusted operator configuration; never derive scope from HTTP.
+
+    The legacy demo remains unchanged by default. The opt-in sandbox mode
+    requires distinct credentials and does not support demo invitations.
+    """
+    raw = os.environ.get("VIEWER_SANDBOX_FLIGHT_JOBS")
+    if raw is None:
+        return False, {os.environ["VIEWER_DEMO_FLIGHT_ID"]:
+                       os.environ["VIEWER_DEMO_SLURM_JOB_ID"]}
+
+    def unique_mapping(pairs):
+        mapping = {}
+        for key, value in pairs:
+            if key in mapping:
+                raise ValueError("Duplicate sandbox flight ID")
+            mapping[key] = value
+        return mapping
+
+    if len(raw) > 4096 or any(os.environ.get(key) for key in (
+            "VIEWER_DEMO_FLIGHT_ID", "VIEWER_DEMO_SLURM_JOB_ID",
+            "VIEWER_DEMO_PASSWORD", "VIEWER_DEMO_INVITE_TOKEN",
+            "VIEWER_DEMO_INVITE_EXPIRY")):
+        raise ValueError("Invalid or mixed sandbox configuration")
+    scope = json.loads(raw, object_pairs_hook=unique_mapping)
+    if not isinstance(scope, dict) or not 1 <= len(scope) <= MAX_SANDBOX_FLIGHTS:
+        raise ValueError("Expected a bounded sandbox flight mapping")
+    return True, scope
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -92,10 +124,9 @@ def create_app():
     from config import config
 
     org = os.environ["VIEWER_DEMO_ORGANIZATION_ID"]
-    flight = os.environ["VIEWER_DEMO_FLIGHT_ID"]
-    job = os.environ["VIEWER_DEMO_SLURM_JOB_ID"]
+    strict, scope = flight_scope()
     token = os.environ["TILER_SERVICE_TOKEN"]
-    password = os.environ["VIEWER_DEMO_PASSWORD"]
+    password = os.environ["VIEWER_SANDBOX_PASSWORD" if strict else "VIEWER_DEMO_PASSWORD"]
     if not re.fullmatch(r"[0-9a-f]{32,64}", password):
         raise ValueError("Invalid demo access password")
     invite = os.environ.get("VIEWER_DEMO_INVITE_TOKEN", "")
@@ -108,8 +139,9 @@ def create_app():
     root = Path(config["storage_path"]).resolve(strict=True)
     db = config["database_details"]
     parsed = urlsplit(tiler)
-    if (not canonical_uuid(org) or not canonical_uuid(flight) or
-            not re.fullmatch(r"[0-9]+", job) or not digest(token) or
+    if (not canonical_uuid(org) or not digest(token) or
+            any(not canonical_uuid(flight) or not isinstance(job, str) or
+                not re.fullmatch(r"[0-9]+", job) for flight, job in scope.items()) or
             parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or
             parsed.netloc != f"127.0.0.1:{parsed.port}" or
             not parsed.port or parsed.path or parsed.query or parsed.fragment or
@@ -128,17 +160,34 @@ def create_app():
     tile_validators = OrderedDict()
     validator_lock = Lock()
     analysis_lock = Lock()
-    identity = {"organization_id": org, "flight_id": flight,
-                "status": "processed", "processing.slurm_job_id": job,
-                "stages.odm.state": "succeeded",
-                "stages.ortho_intel.state": "succeeded"}
+    def in_scope(flight_id):
+        return isinstance(flight_id, str) and flight_id in scope
 
-    def lookup():
+    def lookup(flight_id):
+        if not in_scope(flight_id):
+            return None, None
+        job = scope[flight_id]
+        identity = {"organization_id": org, "flight_id": flight_id}
+        if not strict:
+            # Preserve the v5 demonstration query and legacy descriptor.
+            identity.update({"status": "processed", "processing.slurm_job_id": job,
+                             "stages.odm.state": "succeeded",
+                             "stages.ortho_intel.state": "succeeded"})
+        # In strict mode reject ambiguous records even if only one is ready.
         rows = list(collection.find(identity, {"_id": 0}).limit(2))
         if len(rows) != 1:
             return None, None
         row = rows[0]
-        return row, resolve_product(row, root)
+        if not strict:
+            return row, resolve_product(row, root)
+        if (row.get("organization_id") != org or row.get("flight_id") != flight_id
+                or not isinstance(row.get("processing"), dict)
+                or row["processing"].get("slurm_job_id") != job):
+            return None, None
+        try:
+            return row, validate_publication(row, root)
+        except PublicationNotReady:
+            return None, None
 
     # One worker serves this restricted demo. A new worker/allocation
     # invalidates previous browser sessions; never reuse the tiler token.
@@ -258,7 +307,7 @@ if (/^[0-9a-f]{64}$/.test(token)) {
 
     @app.get("/ping")
     def ping():
-        return jsonify(status="healthy", mode="atlas-demo")
+        return jsonify(status="healthy", mode="atlas-sandbox" if strict else "atlas-demo")
 
     @app.route("/flight-list", methods=["GET", "POST"])
     def flight_list():
@@ -271,22 +320,23 @@ if (/^[0-9a-f]{64}$/.test(token)) {
                 selection = parse_discovery(request.get_json(silent=True))
             except ValueError:
                 return jsonify(error="Invalid discovery request"), 400
-        row, reference = lookup()
-        if not reference or (selection is not None and
-                             not matches_discovery(row, selection)):
-            return jsonify(flights={})
-        timestamp = row.get("mission_start_time")
-        if not isinstance(timestamp, datetime):
-            return jsonify(flights={})
-        details = flight_details(row)
-        return jsonify(flights={flight: details})
+        flights = {}
+        for flight_id in scope:
+            row, reference = lookup(flight_id)
+            if not reference or (selection is not None and
+                                 not matches_discovery(row, selection)):
+                continue
+            if not isinstance(row.get("mission_start_time"), datetime):
+                continue
+            flights[flight_id] = flight_details(row)
+        return jsonify(flights=flights)
 
     def flight_details(row):
         timestamp = row.get("mission_start_time")
         details = {key: row.get(key) if isinstance(row.get(key), str) else ""
                    for key in TEXT_FIELDS}
         details["comments"] = details["comments"][:256]
-        details.update(flight_id=flight, mission_start_time=str(timestamp),
+        details.update(flight_id=row["flight_id"], mission_start_time=str(timestamp),
                        view_only=True)
         return details
 
@@ -298,13 +348,14 @@ if (/^[0-9a-f]{64}$/.test(token)) {
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
             return jsonify(error="Invalid grid request"), 400
-        if body.get("flight_id") != flight:
+        flight_id = body.get("flight_id")
+        if not in_scope(flight_id):
             return jsonify(error="Not available"), 404
         try:
             features, study = parse_grid(body)
         except InvalidGrid as exc:
             return jsonify(error=str(exc)), 400
-        row, reference = lookup()
+        row, reference = lookup(flight_id)
         if not reference or not isinstance(row.get("mission_start_time"), datetime):
             return jsonify(error="Not available"), 404
         if not analysis_lock.acquire(blocking=False):
@@ -331,14 +382,15 @@ if (/^[0-9a-f]{64}$/.test(token)) {
         body = request.get_json(silent=True)
         if not isinstance(body, dict) or set(body) != {"flight_id", "features"}:
             return jsonify(error="Invalid export request"), 400
-        if body["flight_id"] != flight:
+        flight_id = body["flight_id"]
+        if not in_scope(flight_id):
             return jsonify(error="Not available"), 404
         try:
             features = parse_plot_features({"type": "FeatureCollection",
                                             "features": body["features"]})
         except InvalidGrid as exc:
             return jsonify(error=str(exc)), 400
-        row, reference = lookup()
+        row, reference = lookup(flight_id)
         if not reference:
             return jsonify(error="Not available"), 404
         if not analysis_lock.acquire(blocking=False):
@@ -364,9 +416,9 @@ if (/^[0-9a-f]{64}$/.test(token)) {
             analysis_lock.release()
 
     def proxy(flight_id, endpoint, mime, limit):
-        if flight_id != flight or request.args:
+        if not in_scope(flight_id) or request.args:
             return jsonify(error="Not available"), 404
-        row, reference = lookup()
+        row, reference = lookup(flight_id)
         if not reference:
             return jsonify(error="Not available"), 404
 
