@@ -1,0 +1,88 @@
+# Private Atlas multi-flight sandbox
+
+This separate development launcher uses the bounded publication-aware API
+catalog and existing internal tiler. It does not change the atlas-demo
+launcher, OOD templates, v5 tag, publication data, or database records.
+Only loopback listeners are supported. Do not install an OOD app, change
+listener exposure, or share credentials using this runbook.
+
+## Prerequisites and private scope
+
+Use an active Atlas development allocation, the existing Apptainer module
+and Python 3.11/3.14 images and venvs. Verify the API, frontend and tiler
+source revisions and existing frontend build before starting. Test from a
+separate API worktree so the v5 deployment checkout is not switched.
+
+Create an operator-owned directory at
+~/.config/drone-data-viewer/atlas-sandbox (mode 0700) and scope.json (mode
+0600). The JSON contains exactly these keys:
+
+    {
+      "project_root": "/absolute/project/root",
+      "frontend_dir": "/absolute/frontend/build",
+      "tiler_dir": "/absolute/tiler/checkout",
+      "organization_id": "<approved canonical organization UUID>",
+      "flight_jobs": {
+        "<approved canonical flight UUID>": "<ODM job ID>",
+        "<second approved canonical flight UUID>": "<ODM job ID>"
+      }
+    }
+
+Replace placeholders privately with the two explicitly approved sandbox
+fixtures only. Paths must be canonical absolute directories. Do not commit
+the operator's file or fixture identities. The launcher validates the
+configuration shape, not institutional entitlement. It uses the existing
+private App 1 atlas-sandbox/secrets.env credential file only in the API
+child, and does not pass the database credential to the tiler.
+
+## Start and verify
+
+In the separate API worktree:
+
+    bash -n deploy/atlas-sandbox/run-viewer.sh
+    bash deploy/atlas-sandbox/run-viewer.sh <unused-port>
+
+Keep the launcher running in the foreground during smoke checks. It
+creates a private per-session directory containing service logs and a
+random password file (username viewer). It generates a distinct internal
+tiler bearer token and does not create invitations. Do not print or
+publish either credential or copy private logs into issues without review.
+
+The launcher checks allocation membership, configuration, both scoped
+read-only mounts, process liveness and bounded HTTP startup responses.
+These are preliminary checks, not proof of successful authentication,
+database connectivity, or catalog readiness. In a second shell on the
+same allocated node, verify both listeners are loopback-only, unauthenticated
+catalog requests fail, authenticated ping reports atlas-sandbox, the catalog
+contains exactly the two approved fixture identities, and the legacy flight
+is excluded. Use the session password privately and do not expose it in
+command-line arguments, logs, or terminal output. Verify selected-flight
+metadata and raster access through the API before considering browser
+testing. The secure browser cookie is not intended for plain HTTP browsing;
+a local smoke client may explicitly send the cookie on the loopback test.
+
+Stop with Ctrl-C in the launch shell. Both services are supervised together;
+normal cleanup stops them, removes the password file and removes empty
+storage placeholders, while retaining private logs. Verify listeners are
+gone. An interrupted or killed allocation may leave private session files;
+do not recursively delete unexpected contents or touch publication paths.
+No changes to v5 are required for rollback.
+
+## Scope and limitations
+
+Each container receives a private configured storage view with exactly the
+two approved flight directories bound read-only. No raster copies are made.
+Existing automatic project mounts may still expose original filesystem
+paths to the processes. This is application-level defense in depth, not
+OS confinement. Loopback is shared among users of a compute node, not a
+per-user network boundary. The tiler still relies on its bearer token and
+organization scope; the API enforces the flight/job scope and publication
+readiness. Local configuration and password possession do not constitute
+SCINet identity or institutional authorization. Port selection and initial
+HTTP response checks do not eliminate bind races; authenticated smoke
+checks and listener verification are necessary.
+
+Browser-facing deployment requires separate operator approval and a
+review of the private HTTPS route, direct access and OOD proxy limitations.
+Do not infer session isolation or expand scope while identity and access
+policy remain unresolved. No ODM processing or scheduling is required.
