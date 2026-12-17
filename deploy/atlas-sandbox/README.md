@@ -162,9 +162,11 @@ Observed in OOD:
   larger-grid analysis is a separate scalability enhancement.
 
 Earlier API, publication, and launcher validation remains applicable to the
-unchanged portions; the new invitation regression tests require execution
-in the API environment. Local shell/Python syntax checks passed; live OOD
-rendering and invitation redemption were demonstrated.
+unchanged portions. The final API regression suite passed on Atlas at the
+validated implementation revision: 59 tests in 0.607 seconds, including
+the two new invitation tests. Rasterio emitted PendingDeprecationWarning
+messages; no test failures occurred. Local shell/Python syntax checks
+passed; live OOD rendering and invitation redemption were demonstrated.
 
 OOD termination left the owner-private invitation file behind in this
 session; normal signal-trap cleanup is not guaranteed when Slurm terminates
