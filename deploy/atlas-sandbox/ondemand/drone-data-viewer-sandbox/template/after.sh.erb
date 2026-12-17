@@ -1,0 +1,8 @@
+echo "Waiting for Drone Data Viewer on ${host}:${port}..."
+if wait_until_port_used "${host}:${port}" 120; then
+    echo "Viewer is listening"
+else
+    echo "Viewer did not start; inspect session output and private service logs"
+    clean_up 1
+fi
+sleep 2

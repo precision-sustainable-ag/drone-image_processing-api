@@ -1,0 +1,39 @@
+<%
+  node = host.to_s
+  api_port = port.to_s
+  valid_endpoint = node.match?(/\Aatlas-devel-[A-Za-z0-9.-]+\z/) &&
+    api_port.match?(/\A[0-9]{1,5}\z/) && api_port.to_i.between?(1024, 65535)
+  invite = nil
+  if valid_endpoint
+    short_node = node.split(".").first
+    directory = File.expand_path("~/.config/drone-data-viewer/atlas-sandbox")
+    path = File.join(directory, "invite-#{short_node}-#{api_port.to_i}")
+    begin
+      parent = File.lstat(directory)
+      if parent.directory? && parent.uid == Process.uid && (parent.mode & 0077).zero?
+        info = File.lstat(path)
+        if info.file? && info.uid == Process.uid && (info.mode & 0077).zero? &&
+            info.size == 65 && Time.now - info.mtime < 4 * 3600
+          File.open(path, "rb") do |file|
+            opened = file.stat
+            if opened.dev == info.dev && opened.ino == info.ino
+              value = file.read(66)
+              invite = value.strip if value && value.match?(/\A[0-9a-f]{64}\n\z/)
+            end
+          end
+        end
+      end
+    rescue SystemCallError, IOError, ArgumentError
+      # Never display a credential or error path when the file is unavailable.
+      invite = nil
+    end
+  end
+%>
+<% if valid_endpoint && invite %>
+<a class="btn btn-primary" href="/rnode/<%= node %>/<%= api_port %>/invite#<%= invite %>" target="_blank" rel="noopener noreferrer">Connect to Drone Data Viewer</a>
+<p>For an authorized SCINet colleague, copy the Connect link privately. It grants temporary access to this two-flight sandbox until expiration or session shutdown.</p>
+<% elsif valid_endpoint %>
+<p>The private session link is unavailable or expired. Refresh this dashboard; if the session has expired, stop and relaunch it.</p>
+<% else %>
+<p>Unsupported sandbox host or port. Stop this session and check the job output.</p>
+<% end %>

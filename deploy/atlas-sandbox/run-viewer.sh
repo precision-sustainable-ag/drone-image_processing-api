@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
-# Private Atlas development sandbox. No browser-facing listener.
+# Bounded Atlas development sandbox. Loopback by default; explicit OOD opt-in.
 set +x
 set -euo pipefail
 umask 077
 
 fail() { echo "Sandbox: $*" >&2; exit 1; }
 
-[[ $# == 1 && "$1" =~ ^[0-9]{1,5}$ ]] || fail "Usage: run-viewer.sh <loopback API port>"
+[[ $# -ge 1 && $# -le 2 && "$1" =~ ^[0-9]{1,5}$ ]] || fail "Usage: run-viewer.sh <API port> [--ood]"
+api_bind=127.0.0.1
+if [[ $# == 2 ]]; then
+    [[ "$2" == --ood ]] || fail "Only --ood is supported"
+    api_bind=0.0.0.0
+fi
 port=$((10#$1))
 (( port >= 1024 && port <= 65535 )) || fail "Invalid API port"
 [[ "$(hostname -s)" == atlas-devel-* && -n "${SLURM_JOB_ID:-}" ]] ||
@@ -128,11 +133,11 @@ export APPTAINERENV_PYTHONDONTWRITEBYTECODE=1
 
 # Check the requested port and select a different temporary tiler port.
 # Socket release before service bind is inherently subject to a race.
-internal=$(python3 - "$port" <<'PY'
+internal=$(python3 - "$port" "$api_bind" <<'PY'
 import socket
 import sys
 with socket.socket() as api, socket.socket() as tiler:
-    api.bind(("127.0.0.1", int(sys.argv[1])))
+    api.bind((sys.argv[2], int(sys.argv[1])))
     tiler.bind(("127.0.0.1", 0))
     print(tiler.getsockname()[1])
 PY
@@ -144,6 +149,9 @@ target_dir="$view/site-id/$org/flights"
 api_pid=""
 tiler_pid=""
 password_file="$session/password"
+invite_file=""
+invite_token=""
+invite_expiry=""
 cleanup() {
     trap - EXIT INT TERM
     local pid flight
@@ -154,6 +162,7 @@ cleanup() {
         if [[ -n "$pid" ]]; then wait "$pid" 2>/dev/null || true; fi
     done
     rm -f -- "$password_file"
+    if [[ -n "$invite_file" ]]; then rm -f -- "$invite_file"; fi
     for flight in "${flights[@]}"; do
         if [[ -d "$target_dir/$flight" ]]; then
             rmdir -- "$target_dir/$flight" || echo "Retained nonempty storage placeholder" >&2
@@ -202,6 +211,18 @@ read -r password < "$password_file"
 token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 echo "Private session directory: $session"
 echo "Browser username: viewer (session password file: $password_file)"
+if [[ "$api_bind" == 0.0.0.0 ]]; then
+    invite_token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+    invite_expiry="$(( $(date +%s) + 4 * 3600 ))"
+    # The per-user OOD renderer locates this owner-private credential by host
+    # and API port. Never overwrite a stale or unexpected credential file.
+    node=$(hostname -s)
+    [[ "$node" =~ ^atlas-devel-[A-Za-z0-9-]+$ ]] || fail "Invalid OOD node name"
+    candidate="$private/invite-$node-$port"
+    (set -o noclobber; printf '%s\n' "$invite_token" > "$candidate")
+    invite_file="$candidate"
+    echo "Private invitation credential file: $invite_file (expires in four hours or at session end)"
+fi
 
 (
     cd "$tiler"
@@ -246,6 +267,8 @@ wait_ready "$tiler_pid" "http://127.0.0.1:$internal/health" ||
     export APPTAINERENV_VIEWER_DEMO_ORGANIZATION_ID="$org"
     export APPTAINERENV_VIEWER_SANDBOX_FLIGHT_JOBS="$jobs"
     export APPTAINERENV_VIEWER_SANDBOX_PASSWORD="$password"
+    export APPTAINERENV_VIEWER_SANDBOX_INVITE_TOKEN="$invite_token"
+    export APPTAINERENV_VIEWER_SANDBOX_INVITE_EXPIRY="$invite_expiry"
     export APPTAINERENV_VIEWER_DEMO_FLIGHT_ID=""
     export APPTAINERENV_VIEWER_DEMO_SLURM_JOB_ID=""
     export APPTAINERENV_VIEWER_DEMO_PASSWORD=""
@@ -255,7 +278,7 @@ wait_ready "$tiler_pid" "http://127.0.0.1:$internal/health" ||
     export APPTAINERENV_TILER_INTERNAL_URL="http://127.0.0.1:$internal"
     exec apptainer exec --cleanenv "${binds[@]}" \
         "$images/python-3.11-bookworm.sif" "$venv_api/bin/python" -m gunicorn \
-        --bind "127.0.0.1:$port" --workers 1 --threads 4 --timeout 60 \
+        --bind "$api_bind:$port" --workers 1 --threads 4 --timeout 60 \
         'demo_app:create_app()'
 ) > "$session/api.log" 2>&1 &
 api_pid=$!
@@ -263,7 +286,7 @@ wait_ready "$api_pid" "http://127.0.0.1:$port/" ||
     fail "API startup failed; inspect private api.log"
 kill -0 "$tiler_pid" 2>/dev/null || fail "Tiler exited during API startup"
 
-echo "Loopback listeners: API $port; tiler $internal"
+echo "Listeners: API ${api_bind}:$port; tiler 127.0.0.1:$internal"
 echo "Startup responses received; authenticated smoke checks still required."
 if wait -n "$api_pid" "$tiler_pid"; then
     fail "A service exited; ending sandbox session"

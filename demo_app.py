@@ -89,10 +89,13 @@ def flight_scope():
     """Read only trusted operator configuration; never derive scope from HTTP.
 
     The legacy demo remains unchanged by default. The opt-in sandbox mode
-    requires distinct credentials and does not support demo invitations.
+    requires distinct credentials, including any optional invitations.
     """
     raw = os.environ.get("VIEWER_SANDBOX_FLIGHT_JOBS")
     if raw is None:
+        if any(os.environ.get(key) for key in (
+                "VIEWER_SANDBOX_INVITE_TOKEN", "VIEWER_SANDBOX_INVITE_EXPIRY")):
+            raise ValueError("Invalid or mixed demo configuration")
         return False, {os.environ["VIEWER_DEMO_FLIGHT_ID"]:
                        os.environ["VIEWER_DEMO_SLURM_JOB_ID"]}
 
@@ -129,8 +132,9 @@ def create_app():
     password = os.environ["VIEWER_SANDBOX_PASSWORD" if strict else "VIEWER_DEMO_PASSWORD"]
     if not re.fullmatch(r"[0-9a-f]{32,64}", password):
         raise ValueError("Invalid demo access password")
-    invite = os.environ.get("VIEWER_DEMO_INVITE_TOKEN", "")
-    invite_expiry_raw = os.environ.get("VIEWER_DEMO_INVITE_EXPIRY", "")
+    invite_prefix = "VIEWER_SANDBOX" if strict else "VIEWER_DEMO"
+    invite = os.environ.get(f"{invite_prefix}_INVITE_TOKEN", "")
+    invite_expiry_raw = os.environ.get(f"{invite_prefix}_INVITE_EXPIRY", "")
     if invite or invite_expiry_raw:
         if not digest(invite) or not re.fullmatch(r"[0-9]{1,12}", invite_expiry_raw):
             raise ValueError("Invalid demo invitation configuration")
