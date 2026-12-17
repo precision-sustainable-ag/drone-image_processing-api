@@ -62,9 +62,9 @@ testing. The secure browser cookie is not intended for plain HTTP browsing;
 a local smoke client may explicitly send the cookie on the loopback test.
 
 Stop with Ctrl-C in the launch shell. Both services are supervised together;
-normal cleanup stops them, removes the password and any invitation file, and removes empty
-storage placeholders, while retaining private logs. Verify listeners are
-gone. An interrupted or killed allocation may leave private session files;
+normal cleanup stops them, removes the password and any invitation file,
+and removes empty storage placeholders, while retaining private logs.
+Verify listeners are gone. An interrupted or killed allocation may leave private session files;
 do not recursively delete unexpected contents or touch publication paths.
 No changes to v5 are required for rollback.
 
@@ -136,3 +136,58 @@ log it, paste it into tickets, or forward it beyond intended recipients.
 The same two-flight catalog and publication-readiness checks apply to
 invited sessions. Cancel the allocation to revoke access immediately.
 This is not institutional identity or production authorization.
+
+## Atlas M1 validation — 2026-12-17
+
+Operator accepted the initial Atlas interactive Hazel-parity milestone.
+API implementation revision `db803c38521bfa2bc6a5ded5d21ad3d0f1ff79ab`;
+the existing frontend and tiler builds were reused without source changes.
+The demo is deliberately bounded to two operator-approved published Atlas
+flights at the same research station (48 and 313 source images).
+
+Observed in OOD:
+
+- The separate sandbox app launched and Connect opened Find Missions
+  directly without a second username/password prompt.
+- Both flights matched the May 16, 2024 search. Each distinct orthophoto
+  rendered with corresponding flight metadata.
+- On the full-field flight, a 2 × 14 grid with 10 m plots, 1 m alleyways
+  and serpentine ordering advanced after study metadata entry and returned
+  28 plot GLI/VARI results. The export interface was available.
+- Plot naming and exports had previously been validated; this browser
+  session did not independently repeat exports or analysis on both flights.
+- Back navigation cleared selected-flight and grid context. The operator
+  confirmed this matches Hazel; preservation is a deferred enhancement.
+- A 6 × 14 grid exceeded the analysis pixel budget. Keep the resource guard;
+  larger-grid analysis is a separate scalability enhancement.
+
+Earlier API, publication, and launcher validation remains applicable to the
+unchanged portions; the new invitation regression tests require execution
+in the API environment. Local shell/Python syntax checks passed; live OOD
+rendering and invitation redemption were demonstrated.
+
+OOD termination left the owner-private invitation file behind in this
+session; normal signal-trap cleanup is not guaranteed when Slurm terminates
+a job. Deleting OOD session history does not clean this directory. Verify
+the job has ended and the API listener is absent on the original compute
+node (for example, `ss -H -ltn 'sport = :<port>'`, substituting the actual
+port) before removing the exact stale `invite-<short-host>-<port>` file.
+Do not print its contents, remove an active session's credential, or
+recursively delete other session files. A new launch generates an independent
+credential; a leftover file cannot authorize a new service. The observed
+residual file is a known lifecycle limitation, not a functional parity
+failure; do not report automatic OOD cleanup as validated.
+
+Management direction reported by the operator on December 17: published
+data are readable by authenticated SCINet users; delegate authentication
+to the hosting platform, use MongoDB application identities where user
+ownership matters, and defer group permissions until needed. This temporary
+sandbox still uses an internal access gate because the OOD/compute-node
+boundary and cross-user routing have not independently been verified.
+Do not treat the demo as production authorization.
+
+M1 is limited to the demonstrated Atlas workflow. General multi-site
+discovery, Ceres deployment, integrated App 1 to App 2 acceptance (#46),
+and production hosting are not established by this result. Multi-batch
+upload/finalization (#32) and process-on-demand (#34) are separate App 1
+features, not M1 requirements.
