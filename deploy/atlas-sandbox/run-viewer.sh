@@ -149,7 +149,7 @@ target_dir="$view/site-id/$org/flights"
 api_pid=""
 tiler_pid=""
 password_file="$session/password"
-invite_file="$session/invite"
+invite_file=""
 invite_token=""
 invite_expiry=""
 cleanup() {
@@ -161,7 +161,8 @@ cleanup() {
     for pid in "$api_pid" "$tiler_pid"; do
         if [[ -n "$pid" ]]; then wait "$pid" 2>/dev/null || true; fi
     done
-    rm -f -- "$password_file" "$invite_file"
+    rm -f -- "$password_file"
+    if [[ -n "$invite_file" ]]; then rm -f -- "$invite_file"; fi
     for flight in "${flights[@]}"; do
         if [[ -d "$target_dir/$flight" ]]; then
             rmdir -- "$target_dir/$flight" || echo "Retained nonempty storage placeholder" >&2
@@ -213,7 +214,13 @@ echo "Browser username: viewer (session password file: $password_file)"
 if [[ "$api_bind" == 0.0.0.0 ]]; then
     invite_token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
     invite_expiry="$(( $(date +%s) + 4 * 3600 ))"
-    printf '%s\n' "$invite_token" > "$invite_file"
+    # The per-user OOD renderer locates this owner-private credential by host
+    # and API port. Never overwrite a stale or unexpected credential file.
+    node=$(hostname -s)
+    [[ "$node" =~ ^atlas-devel-[A-Za-z0-9-]+$ ]] || fail "Invalid OOD node name"
+    candidate="$private/invite-$node-$port"
+    (set -o noclobber; printf '%s\n' "$invite_token" > "$candidate")
+    invite_file="$candidate"
     echo "Private invitation credential file: $invite_file (expires in four hours or at session end)"
 fi
 

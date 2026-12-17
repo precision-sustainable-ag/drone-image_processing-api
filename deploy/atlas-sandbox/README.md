@@ -110,15 +110,21 @@ or scheduling is required.
 ## Private demonstration invitations
 
 OOD mode generates a separate random 256-bit invitation credential in the
-private per-session `invite` file (path in the job output), expiring four
+owner-private `invite-<short-host>-<port>` file (path in the job output), expiring four
 hours after generation or when the allocation ends, whichever comes first.
 The launcher removes the file on normal cleanup. Loopback mode does not
 create one. The sandbox uses separate invitation environment variables and
 retains the existing v5 invitation endpoint and session-cookie behavior.
 
-For an already authorized recipient, privately append `invite#<credential>`
-to the exact HTTPS OOD session root URL, including its trailing slash.
-The fragment is removed and submitted in a same-origin POST. Successful
+The per-user OOD dashboard reads the owner-private credential and adds it
+as a fragment to the normal Connect button. The operator clicks Connect
+without entering a separate application username or password. Share the
+Connect link privately only with already authorized SCINet recipients.
+The launcher refuses to overwrite an existing credential file; after an
+abrupt termination, inspect any stale file before removing it.
+The fragment is removed and submitted in a same-origin POST. The dashboard
+must run under the launcher owner's identity and have access to the private
+configuration directory; otherwise it displays no connection link. Successful
 redemption produces a Secure, HttpOnly, SameSite=Strict session cookie
 with server-enforced expiry. Manual password login remains available.
 
