@@ -1,0 +1,10 @@
+<%
+  node = host.to_s
+  api_port = port.to_s
+%>
+<% if node.match?(/\Aatlas-devel-[A-Za-z0-9.-]+\z/) && api_port.match?(/\A[0-9]{1,5}\z/) && api_port.to_i.between?(1024, 65535) %>
+<p>Temporary two-flight sandbox. Sign in with username <code>viewer</code> and the password from the private session file indicated in the job output. Use only the HTTPS Open OnDemand session link.</p>
+<a class="btn btn-primary" href="/rnode/<%= node %>/<%= api_port %>/" target="_blank" rel="noopener noreferrer">Connect to Drone Data Viewer</a>
+<% else %>
+<p>Unsupported sandbox host or port. Stop this session and check the job output.</p>
+<% end %>

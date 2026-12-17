@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set +x
+set -euo pipefail
+umask 077
+api="$HOME/.config/drone-data-viewer/atlas-sandbox/checkout"
+[[ -L "$api" && -f "$api/deploy/atlas-sandbox/run-viewer.sh" ]] || {
+    echo "Configure the private sandbox checkout link before starting this app." >&2
+    exit 1
+}
+exec bash "$api/deploy/atlas-sandbox/run-viewer.sh" "${port}" --ood

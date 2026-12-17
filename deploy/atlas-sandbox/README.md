@@ -2,9 +2,9 @@
 
 This separate development launcher uses the bounded publication-aware API
 catalog and existing internal tiler. It does not change the atlas-demo
-launcher, OOD templates, v5 tag, publication data, or database records.
-Only loopback listeners are supported. Do not install an OOD app, change
-listener exposure, or share credentials using this runbook.
+launcher, existing v5 OOD templates, v5 tag, publication data, or database records.
+Loopback is the default. The separate OOD template explicitly opts into a
+browser-facing API listener for an approved temporary demonstration.
 
 ## Prerequisites and private scope
 
@@ -82,7 +82,28 @@ SCINet identity or institutional authorization. Port selection and initial
 HTTP response checks do not eliminate bind races; authenticated smoke
 checks and listener verification are necessary.
 
-Browser-facing deployment requires separate operator approval and a
-review of the private HTTPS route, direct access and OOD proxy limitations.
-Do not infer session isolation or expand scope while identity and access
-policy remain unresolved. No ODM processing or scheduling is required.
+## Temporary OOD demonstration (explicit operator approval required)
+
+Use only the two approved fixtures and the existing HTTPS Atlas OOD route.
+From the separate sandbox checkout, create the operator-owned link
+`~/.config/drone-data-viewer/atlas-sandbox/checkout` to that checkout (do not
+overwrite an existing link). Install the directory
+`ondemand/drone-data-viewer-sandbox` from this runbook's directory into
+`~/ondemand/dev/` as a separate app; leave the v5 app untouched. Select the
+approved development partition, project account and one slot.
+
+The new template invokes `run-viewer.sh <port> --ood`, binding only the API
+on 0.0.0.0 as in the v5 pattern. The tiler remains loopback-only. Read the
+private session password locally from the path in job output, sign in only
+via the HTTPS OOD Connect link, and do not share or log credentials. No
+invitation or authentication bypass is provided. Verify anonymous catalog
+requests are denied, exactly the two approved flights appear after sign-in,
+and either flight can be selected, rendered, analyzed and exported. Stop the
+session after the demonstration and verify cleanup. Rollback is to stop the
+session and remove only the separate development app and its checkout link.
+
+The API listener may be directly reachable by other users; the application
+password gate does not prove network or SCINet identity isolation. Do not
+use direct HTTP for browser sign-in or assume OOD isolation. This mode does
+not establish approval for broader access or production. No ODM processing
+or scheduling is required.

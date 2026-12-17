@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
-# Private Atlas development sandbox. No browser-facing listener.
+# Bounded Atlas development sandbox. Loopback by default; explicit OOD opt-in.
 set +x
 set -euo pipefail
 umask 077
 
 fail() { echo "Sandbox: $*" >&2; exit 1; }
 
-[[ $# == 1 && "$1" =~ ^[0-9]{1,5}$ ]] || fail "Usage: run-viewer.sh <loopback API port>"
+[[ $# -ge 1 && $# -le 2 && "$1" =~ ^[0-9]{1,5}$ ]] || fail "Usage: run-viewer.sh <API port> [--ood]"
+api_bind=127.0.0.1
+if [[ $# == 2 ]]; then
+    [[ "$2" == --ood ]] || fail "Only --ood is supported"
+    api_bind=0.0.0.0
+fi
 port=$((10#$1))
 (( port >= 1024 && port <= 65535 )) || fail "Invalid API port"
 [[ "$(hostname -s)" == atlas-devel-* && -n "${SLURM_JOB_ID:-}" ]] ||
@@ -128,11 +133,11 @@ export APPTAINERENV_PYTHONDONTWRITEBYTECODE=1
 
 # Check the requested port and select a different temporary tiler port.
 # Socket release before service bind is inherently subject to a race.
-internal=$(python3 - "$port" <<'PY'
+internal=$(python3 - "$port" "$api_bind" <<'PY'
 import socket
 import sys
 with socket.socket() as api, socket.socket() as tiler:
-    api.bind(("127.0.0.1", int(sys.argv[1])))
+    api.bind((sys.argv[2], int(sys.argv[1])))
     tiler.bind(("127.0.0.1", 0))
     print(tiler.getsockname()[1])
 PY
@@ -255,7 +260,7 @@ wait_ready "$tiler_pid" "http://127.0.0.1:$internal/health" ||
     export APPTAINERENV_TILER_INTERNAL_URL="http://127.0.0.1:$internal"
     exec apptainer exec --cleanenv "${binds[@]}" \
         "$images/python-3.11-bookworm.sif" "$venv_api/bin/python" -m gunicorn \
-        --bind "127.0.0.1:$port" --workers 1 --threads 4 --timeout 60 \
+        --bind "$api_bind:$port" --workers 1 --threads 4 --timeout 60 \
         'demo_app:create_app()'
 ) > "$session/api.log" 2>&1 &
 api_pid=$!
@@ -263,7 +268,7 @@ wait_ready "$api_pid" "http://127.0.0.1:$port/" ||
     fail "API startup failed; inspect private api.log"
 kill -0 "$tiler_pid" 2>/dev/null || fail "Tiler exited during API startup"
 
-echo "Loopback listeners: API $port; tiler $internal"
+echo "Listeners: API ${api_bind}:$port; tiler 127.0.0.1:$internal"
 echo "Startup responses received; authenticated smoke checks still required."
 if wait -n "$api_pid" "$tiler_pid"; then
     fail "A service exited; ending sandbox session"
