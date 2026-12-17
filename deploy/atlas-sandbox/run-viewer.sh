@@ -149,6 +149,9 @@ target_dir="$view/site-id/$org/flights"
 api_pid=""
 tiler_pid=""
 password_file="$session/password"
+invite_file="$session/invite"
+invite_token=""
+invite_expiry=""
 cleanup() {
     trap - EXIT INT TERM
     local pid flight
@@ -158,7 +161,7 @@ cleanup() {
     for pid in "$api_pid" "$tiler_pid"; do
         if [[ -n "$pid" ]]; then wait "$pid" 2>/dev/null || true; fi
     done
-    rm -f -- "$password_file"
+    rm -f -- "$password_file" "$invite_file"
     for flight in "${flights[@]}"; do
         if [[ -d "$target_dir/$flight" ]]; then
             rmdir -- "$target_dir/$flight" || echo "Retained nonempty storage placeholder" >&2
@@ -207,6 +210,12 @@ read -r password < "$password_file"
 token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 echo "Private session directory: $session"
 echo "Browser username: viewer (session password file: $password_file)"
+if [[ "$api_bind" == 0.0.0.0 ]]; then
+    invite_token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+    invite_expiry="$(( $(date +%s) + 4 * 3600 ))"
+    printf '%s\n' "$invite_token" > "$invite_file"
+    echo "Private invitation credential file: $invite_file (expires in four hours or at session end)"
+fi
 
 (
     cd "$tiler"
@@ -251,6 +260,8 @@ wait_ready "$tiler_pid" "http://127.0.0.1:$internal/health" ||
     export APPTAINERENV_VIEWER_DEMO_ORGANIZATION_ID="$org"
     export APPTAINERENV_VIEWER_SANDBOX_FLIGHT_JOBS="$jobs"
     export APPTAINERENV_VIEWER_SANDBOX_PASSWORD="$password"
+    export APPTAINERENV_VIEWER_SANDBOX_INVITE_TOKEN="$invite_token"
+    export APPTAINERENV_VIEWER_SANDBOX_INVITE_EXPIRY="$invite_expiry"
     export APPTAINERENV_VIEWER_DEMO_FLIGHT_ID=""
     export APPTAINERENV_VIEWER_DEMO_SLURM_JOB_ID=""
     export APPTAINERENV_VIEWER_DEMO_PASSWORD=""

@@ -45,7 +45,7 @@ In the separate API worktree:
 Keep the launcher running in the foreground during smoke checks. It
 creates a private per-session directory containing service logs and a
 random password file (username viewer). It generates a distinct internal
-tiler bearer token and does not create invitations. Do not print or
+tiler bearer token and does not create invitations in loopback mode. Do not print or
 publish either credential or copy private logs into issues without review.
 
 The launcher checks allocation membership, configuration, both scoped
@@ -62,7 +62,7 @@ testing. The secure browser cookie is not intended for plain HTTP browsing;
 a local smoke client may explicitly send the cookie on the loopback test.
 
 Stop with Ctrl-C in the launch shell. Both services are supervised together;
-normal cleanup stops them, removes the password file and removes empty
+normal cleanup stops them, removes the password and any invitation file, and removes empty
 storage placeholders, while retaining private logs. Verify listeners are
 gone. An interrupted or killed allocation may leave private session files;
 do not recursively delete unexpected contents or touch publication paths.
@@ -93,10 +93,9 @@ overwrite an existing link). Install the directory
 approved development partition, project account and one slot.
 
 The new template invokes `run-viewer.sh <port> --ood`, binding only the API
-on 0.0.0.0 as in the v5 pattern. The tiler remains loopback-only. Read the
-private session password locally from the path in job output, sign in only
-via the HTTPS OOD Connect link, and do not share or log credentials. No
-invitation or authentication bypass is provided. Verify anonymous catalog
+on 0.0.0.0 as in the v5 pattern. The tiler remains loopback-only. Sign in only via the HTTPS OOD Connect
+link or the private invitation described below. The manual password remains
+available to the operator. Verify anonymous catalog
 requests are denied, exactly the two approved flights appear after sign-in,
 and either flight can be selected, rendered, analyzed and exported. Stop the
 session after the demonstration and verify cleanup. Rollback is to stop the
@@ -107,3 +106,27 @@ password gate does not prove network or SCINet identity isolation. Do not
 use direct HTTP for browser sign-in or assume OOD isolation. This mode does
 not establish approval for broader access or production. No ODM processing
 or scheduling is required.
+
+## Private demonstration invitations
+
+OOD mode generates a separate random 256-bit invitation credential in the
+private per-session `invite` file (path in the job output), expiring four
+hours after generation or when the allocation ends, whichever comes first.
+The launcher removes the file on normal cleanup. Loopback mode does not
+create one. The sandbox uses separate invitation environment variables and
+retains the existing v5 invitation endpoint and session-cookie behavior.
+
+For an already authorized recipient, privately append `invite#<credential>`
+to the exact HTTPS OOD session root URL, including its trailing slash.
+The fragment is removed and submitted in a same-origin POST. Successful
+redemption produces a Secure, HttpOnly, SameSite=Strict session cookie
+with server-enforced expiry. Manual password login remains available.
+
+Recipients must have their own SCINet account and sign in to SCINet OOD
+before opening the link. Cross-user OOD access is not established by this
+feature. The reusable link is a bearer credential: anyone who possesses it
+and can reach the endpoint can redeem it until expiry. Do not publish it,
+log it, paste it into tickets, or forward it beyond intended recipients.
+The same two-flight catalog and publication-readiness checks apply to
+invited sessions. Cancel the allocation to revoke access immediately.
+This is not institutional identity or production authorization.

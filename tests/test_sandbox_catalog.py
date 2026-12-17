@@ -168,6 +168,40 @@ class SandboxTests(unittest.TestCase):
                     create_app()
         self.assertEqual(self.get("/invite").status_code, 404)
 
+    def test_sandbox_invitation_retains_scope_and_expires(self):
+        token = "a" * 64
+        with patch.dict(os.environ, {"VIEWER_SANDBOX_INVITE_TOKEN": token,
+                                    "VIEWER_SANDBOX_INVITE_EXPIRY": "2000"}), patch("demo_app.time.time", return_value=1000):
+            app = create_app()
+            client = app.test_client()
+            self.assertEqual(client.get("/flight-list", base_url=ORIGIN).status_code, 401)
+            page = client.get("/invite", base_url=ORIGIN)
+            self.assertEqual(page.status_code, 200)
+            self.assertNotIn(token.encode(), page.data)
+            self.assertEqual(client.post("/invite", data={"token": "b" * 64},
+                                         base_url=ORIGIN).status_code, 401)
+            response = client.post("/invite", data={"token": token}, base_url=ORIGIN)
+            self.assertEqual(response.status_code, 303)
+            for attribute in ("Secure", "HttpOnly", "SameSite=Strict", "Max-Age=1000"):
+                self.assertIn(attribute, response.headers["Set-Cookie"])
+            self.assertEqual(set(client.get("/flight-list", base_url=ORIGIN).json["flights"]), {A, B})
+            self.collection.find.reset_mock()
+            self.assertEqual(client.get(self.path(OTHER), base_url=ORIGIN).status_code, 404)
+            self.collection.find.assert_not_called()
+            with patch("demo_app.time.time", return_value=2000):
+                self.assertEqual(client.get("/flight-list", base_url=ORIGIN).status_code, 401)
+                self.assertEqual(client.post("/invite", data={"token": token},
+                                             base_url=ORIGIN).status_code, 404)
+
+    def test_invalid_sandbox_invitation_configuration(self):
+        for settings in ({"VIEWER_SANDBOX_INVITE_TOKEN": "a" * 64},
+                         {"VIEWER_SANDBOX_INVITE_EXPIRY": "2000"},
+                         {"VIEWER_SANDBOX_INVITE_TOKEN": "invalid",
+                          "VIEWER_SANDBOX_INVITE_EXPIRY": "2000"}):
+            with self.subTest(settings=settings), patch.dict(os.environ, settings):
+                with self.assertRaises(ValueError):
+                    create_app()
+
     def test_unauthorized_requests_never_query(self):
         self.collection.find.reset_mock()
         anonymous = self.app.test_client()
